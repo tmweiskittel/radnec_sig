@@ -70,56 +70,53 @@ metadata[
 ]
 
 # -------------------------------------------------------------------------
-# Define the two continuous analyses
+# Define three analysis cohorts
+#
+# 1. RN: exclusive RN specimens plus all measured-zero specimens.
+# 2. Pseudopalisading: exclusive pseudopalisading specimens plus all
+#    measured-zero specimens.
+# 3. Combined: all eligible specimens with measured necrosis.
+#
+# Zero-necrosis specimens are included regardless of pathology flags.
+# Among specimens with >0% necrosis, the type-specific cohorts require
+# the other necrosis flag to be explicitly absent.
 # -------------------------------------------------------------------------
 
 cohorts <- list(
-  all_specimens = copy(metadata),
 
-  rn_positive = copy(
-    metadata[`Radiation necrosis` == "Present"]
-  )
+  rn_exclusive_with_zeros = copy(
+    metadata[
+      necrosis_pct == 0 |
+        (
+          `Radiation necrosis` == "Present" &
+            `Pseudopalisading necrosis` == "Absent"
+        )
+    ]
+  ),
+
+  pseudopalisading_exclusive_with_zeros = copy(
+    metadata[
+      necrosis_pct == 0 |
+        (
+          `Radiation necrosis` == "Absent" &
+            `Pseudopalisading necrosis` %in% c("Present", "Abundant")
+        )
+    ]
+  ),
+
+  combined_measured_necrosis = copy(metadata)
 )
 
-# One count/phenotype-summary file for both analyses.
-cohort_summary <- rbindlist(
-  lapply(names(cohorts), function(analysis_name) {
+# Verify that every measured-zero specimen is retained in all three cohorts.
+zero_ids <- metadata[necrosis_pct == 0, id]
 
-    dat <- cohorts[[analysis_name]]
-
-    data.table(
-      analysis = analysis_name,
-      n_samples = nrow(dat),
-      n_patients = uniqueN(dat$patID),
-      n_zero_necrosis = sum(dat$necrosis_pct == 0),
-      n_distinct_necrosis_values = uniqueN(dat$necrosis_pct),
-      min_necrosis_pct = if (nrow(dat)) min(dat$necrosis_pct) else NA_real_,
-      median_necrosis_pct = if (nrow(dat)) median(dat$necrosis_pct) else NA_real_,
-      max_necrosis_pct = if (nrow(dat)) max(dat$necrosis_pct) else NA_real_
-    )
-  })
+stopifnot(
+  all(vapply(
+    cohorts,
+    function(dat) all(zero_ids %in% dat$id),
+    logical(1)
+  ))
 )
-
-print(cohort_summary)
-
-fwrite(
-  cohort_summary,
-  file.path(output_dir, "cohort_summary.tsv"),
-  sep = "\t"
-)
-
-# Save the exact metadata for each analysis.
-for (analysis_name in names(cohorts)) {
-
-  fwrite(
-    cohorts[[analysis_name]],
-    file.path(
-      output_dir,
-      paste0(analysis_name, "_metadata.tsv")
-    ),
-    sep = "\t"
-  )
-}
 
 # -------------------------------------------------------------------------
 # Check patient-level independence before fitting DSS
