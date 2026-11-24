@@ -362,13 +362,24 @@ run_continuous_analysis <- function(analysis_name, dat_meta) {
     smoothing = FALSE
   )
 
-  result <- as.data.table(
-    DSS::DMLtest.multiFactor(
-      fit,
-      coef = "necrosis_per_10pct"
-    )
-  )
 
+  result <- as.data.table(
+  DSS::DMLtest.multiFactor(
+    fit,
+    coef = "necrosis_per_10pct"
+  )
+)
+
+# DSS multifactor output uses "fdrs"; standardize for downstream code.
+stopifnot(
+  all(c("chr", "pos", "stat", "pvals", "fdrs") %in% names(result))
+)
+
+setnames(
+  result,
+  old = "fdrs",
+  new = "fdr"
+)
   result[
     ,
     analysis := analysis_name
