@@ -1,7 +1,4 @@
 library(data.table)
-library(dplyr)
-library(readr)
-library(tibble)
 library(DSS)
 library(bsseq)
 
@@ -9,140 +6,291 @@ library(bsseq)
 # Setup
 # -------------------------------------------------------------------------
 
-dir.create(
-  "results/differential_methylation",
-  recursive = TRUE,
-  showWarnings = FALSE
-)
+output_dir <- "results/differential_methylation"
+metadata_dir <- "results/comparisons"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(metadata_dir, recursive = TRUE, showWarnings = FALSE)
 
 prevalence_threshold <- 0.50
+necrosis_threshold <- 0.05
 
-# -------------------------------------------------------------------------
-# Load comparison metadata
-# -------------------------------------------------------------------------
-
-comparison_1 <- read_tsv(
-  "results/comparisons/radnec_vs_recurrent.tsv",
-  show_col_types = FALSE
+included_diagnoses <- c(
+  "GBM classic",
+  "GBM giant cell",
+  "Gliosarcoma",
+  "Radiation necrosis"
 )
 
-comparison_2 <- read_tsv(
-  "results/comparisons/necrosis_type.tsv",
-  show_col_types = FALSE
-)
+# -------------------------------------------------------------------------
+# Read metadata and restrict to first recurrence
+# -------------------------------------------------------------------------
+
+metadata <- fread(
+  "meta/GBMatch_sampleAnnotation (1).tsv",
+  na.strings = c("", "NA")
+)[
+  surgery == 2 &
+    category == "GBMatch" &
+    WHO2016_classification %in% included_diagnoses
+]
 
 stopifnot(
-  all(comparison_1$surgery == 2),
-  all(comparison_2$surgery == 2),
-  !anyDuplicated(comparison_1$id),
-  !anyDuplicated(comparison_2$id)
+  nrow(metadata) > 0L,
+  !anyNA(metadata$id),
+  !anyNA(metadata$patID),
+  !anyDuplicated(metadata$id)
 )
 
-# -------------------------------------------------------------------------
-# Load RRBS data
-# -------------------------------------------------------------------------
+# These two-group models treat specimens as independent.
+repeated_patients <- metadata[
+  ,
+  .(n_samples = .N),
+  by = patID
+][
+  n_samples > 1L
+]
 
-load("data/klughammer/rrbsCg.RData")
+if (nrow(repeated_patients) > 0L) {
+  print(repeated_patients)
+  stop("Repeated patients require a specimen-selection rule or another model.")
+}
 
-stopifnot(
-  exists("ret"),
-  is.data.table(ret),
-  all(c(
-    "id",
-    "chr",
-    "start",
-    "hitCount",
-    "readCount"
-  ) %in% names(ret))
-)
-
-comparison_3 <- read_tsv(
-  "results/comparisons/high_necrosis_radnec_vs_pseudopalisading.tsv",
-  show_col_types = FALSE
-)
-
-comparison_ids <- unique(c(
-  comparison_1$id,
-  comparison_2$id,
-  comparison_3$id
-))
-
-rrbs <- ret[
-  id %in% comparison_ids,
-  .(
-    id,
-    chr,
-    start,
-    hitCount,
-    readCount
+metadata[
+  ,
+  `:=`(
+    radnec = fcase(
+      `Radiation necrosis` == "Present", TRUE,
+      `Radiation necrosis` == "Absent", FALSE,
+      default = NA
+    ),
+    pseudopalisading = fcase(
+      `Pseudopalisading necrosis` %in% c("Present", "Abundant"), TRUE,
+      `Pseudopalisading necrosis` == "Absent", FALSE,
+      default = NA
+    )
   )
 ]
 
-rm(ret)
+metadata[
+  ,
+  necrosis_class := fcase(
+    radnec & !pseudopalisading,
+    "Radiation necrosis",
+
+    !radnec & pseudopalisading,
+    "Pseudopalisading necrosis",
+
+    !radnec & !pseudopalisading,
+    "Neither",
+
+    radnec & pseudopalisading,
+    "Both",
+
+    default = NA_character_
+  )
+]
+
+# -------------------------------------------------------------------------
+# Comparison 1: WHO RN diagnosis versus tumor without annotated RN
+# -------------------------------------------------------------------------
+
+comparison_1 <- copy(metadata)
+
+comparison_1[
+  ,
+  group := fcase(
+    WHO2016_classification == "Radiation necrosis",
+    "Radiation necrosis",
+
+    WHO2016_classification != "Radiation necrosis" & !radnec,
+    "Recurrent tumor",
+
+    default = NA_character_
+  )
+]
+
+comparison_1 <- comparison_1[!is.na(group)]
+
+# -------------------------------------------------------------------------
+# Comparison 2: exclusive necrosis phenotypes, without a percentage cutoff
+# -------------------------------------------------------------------------
+
+comparison_2 <- copy(
+  metadata[
+    necrosis_class %in% c(
+      "Radiation necrosis",
+      "Pseudopalisading necrosis",
+      "Neither"
+    )
+  ]
+)
+
+comparison_2[, group := necrosis_class]
+
+# -------------------------------------------------------------------------
+# Comparison 3: >=5% in necrosis-positive groups plus neither controls
+#
+# Controls are defined by absent pathology flags, not by measured 0%.
+# No percentage cutoff is applied to the neither group.
+# -------------------------------------------------------------------------
+
+comparison_3 <- copy(
+  comparison_2[
+    group == "Neither" |
+      (
+        group %in% c(
+          "Radiation necrosis",
+          "Pseudopalisading necrosis"
+        ) &
+          is.finite(`Relative share necrosis`) &
+          `Relative share necrosis` >= necrosis_threshold
+      )
+  ]
+)
+
+cohorts <- list(
+  diagnosis = comparison_1,
+  necrosis_type = comparison_2,
+  high_necrosis = comparison_3
+)
+
+# Save the exact cohorts used by this script.
+for (cohort_name in names(cohorts)) {
+  fwrite(
+    cohorts[[cohort_name]],
+    file.path(
+      metadata_dir,
+      paste0(cohort_name, "_analysis_metadata.tsv")
+    ),
+    sep = "\t"
+  )
+}
+
+sample_counts <- rbindlist(
+  lapply(names(cohorts), function(cohort_name) {
+
+    counts <- cohorts[[cohort_name]][
+      ,
+      .(
+        n_samples = .N,
+        n_patients = uniqueN(patID)
+      ),
+      by = group
+    ]
+
+    counts[, cohort := cohort_name]
+    setcolorder(counts, c("cohort", "group", "n_samples", "n_patients"))
+    counts
+  })
+)
+
+print(sample_counts)
+
+fwrite(
+  sample_counts,
+  file.path(output_dir, "sample_counts.tsv"),
+  sep = "\t"
+)
+
+# -------------------------------------------------------------------------
+# Load RRBS counts and restrict to analysis samples
+# -------------------------------------------------------------------------
+
+rrbs_env <- new.env()
+
+load(
+  "data/klughammer/rrbsCg.RData",
+  envir = rrbs_env
+)
+
+stopifnot(
+  exists("ret", envir = rrbs_env, inherits = FALSE),
+  is.data.table(rrbs_env$ret),
+  all(
+    c("id", "chr", "start", "hitCount", "readCount") %in%
+      names(rrbs_env$ret)
+  )
+)
+
+analysis_ids <- unique(
+  unlist(lapply(cohorts, function(dat) dat$id), use.names = FALSE)
+)
+
+rrbs <- rrbs_env$ret[
+  id %in% analysis_ids,
+  .(id, chr, start, hitCount, readCount)
+]
+
+rm(rrbs_env)
 gc()
 
-# Verify assumptions about supplied rrbsCg object
+missing_ids <- setdiff(analysis_ids, unique(rrbs$id))
+
+if (length(missing_ids) > 0L) {
+  stop(
+    "Samples missing from RRBS: ",
+    paste(missing_ids, collapse = ", ")
+  )
+}
+
 stopifnot(
-  all(rrbs$hitCount >= 0),
-  all(rrbs$readCount >= 10),
+  !anyNA(rrbs),
+  all(rrbs$hitCount >= 0L),
+  all(rrbs$readCount >= 10L),
   all(rrbs$hitCount <= rrbs$readCount)
 )
 
+if (anyDuplicated(rrbs, by = c("id", "chr", "start"))) {
+  stop("Duplicate sample/CpG records found.")
+}
+
 cat(
-  "\nRRBS analysis object\n",
-  "Rows: ", format(nrow(rrbs), big.mark = ","), "\n",
-  "Samples: ", uniqueN(rrbs$id), "\n",
+  "\nRRBS subset: ",
+  format(nrow(rrbs), big.mark = ","),
+  " observations across ",
+  uniqueN(rrbs$id),
+  " samples.\n",
   sep = ""
 )
 
 # -------------------------------------------------------------------------
-# Helper: identify CpGs with >=50% prevalence in every group
+# Eligible CpGs: >=50% prevalence in every group within a cohort
 # -------------------------------------------------------------------------
 
-get_eligible_cpgs <- function(
-  rrbs_data,
-  metadata,
-  group_col,
-  threshold = 0.50
-) {
+get_eligible_cpgs <- function(cohort_metadata) {
 
-  metadata <- as.data.table(metadata)
-
-  group_sizes <- metadata[
+  group_sizes <- cohort_metadata[
     ,
-    .(
-      group_n = uniqueN(id)
-    ),
-    by = group_col
+    .(group_n = uniqueN(id)),
+    by = group
   ]
 
-  dat <- rrbs_data[
-    id %in% metadata$id
+  if (nrow(group_sizes) < 2L || any(group_sizes$group_n < 2L)) {
+    stop("Each comparison group must contain at least two specimens.")
+  }
+
+  dat <- rrbs[
+    id %in% cohort_metadata$id,
+    .(id, chr, start)
   ]
 
   dat[
-    metadata,
-    group := get(paste0("i.", group_col)),
+    cohort_metadata[, .(id, group)],
+    group := i.group,
     on = "id"
   ]
 
   prevalence <- dat[
     ,
-    .(
-      n_samples = uniqueN(id)
-    ),
-    by = .(
-      chr,
-      start,
-      group
-    )
+    .(n_samples = uniqueN(id)),
+    by = .(chr, start, group)
   ]
 
   prevalence <- merge(
     prevalence,
     group_sizes,
-    by.x = "group",
-    by.y = group_col
+    by = "group"
   )
 
   prevalence[
@@ -150,659 +298,246 @@ get_eligible_cpgs <- function(
     sample_prevalence := n_samples / group_n
   ]
 
-  n_groups <- uniqueN(metadata[[group_col]])
-
   eligible <- prevalence[
-    sample_prevalence >= threshold,
-    .(
-      n_groups_passing = uniqueN(group)
-    ),
-    by = .(
-      chr,
-      start
-    )
+    sample_prevalence >= prevalence_threshold,
+    .(n_groups_passing = uniqueN(group)),
+    by = .(chr, start)
   ][
-    n_groups_passing == n_groups,
-    .(
-      chr,
-      start
-    )
+    n_groups_passing == nrow(group_sizes),
+    .(chr, start)
   ]
 
-  list(
-    eligible = eligible,
-    prevalence = prevalence,
-    group_sizes = group_sizes
-  )
+  setorder(eligible, chr, start)
+  eligible
 }
 
 # -------------------------------------------------------------------------
-# Helper: create a BSseq object for two groups
+# Fit one pairwise DSS comparison
 # -------------------------------------------------------------------------
 
-make_bsseq <- function(
-  rrbs_data,
-  metadata,
-  group_col,
+run_comparison <- function(
+  cohort_metadata,
+  eligible,
   group_1,
   group_2,
-  eligible_cpgs
+  output_file
 ) {
 
-  metadata <- as.data.table(metadata)
+  pair_metadata <- cohort_metadata[
+    group %in% c(group_1, group_2)
+  ]
 
-  metadata <- metadata[
-    get(group_col) %in% c(
-      group_1,
-      group_2
+  sample_ids <- pair_metadata$id
+
+  dat <- rrbs[id %in% sample_ids]
+
+  dat <- dat[
+    eligible,
+    on = .(chr, start),
+    nomatch = 0L
+  ]
+
+  covered_ids <- unique(dat$id)
+
+  if (!all(sample_ids %in% covered_ids)) {
+    stop(
+      "Samples with no eligible CpGs: ",
+      paste(setdiff(sample_ids, covered_ids), collapse = ", ")
     )
-  ]
+  }
 
-  sample_ids <- metadata$id
-
-  dat <- rrbs_data[
-    id %in% sample_ids
-  ]
-
-  dat <- merge(
-    dat,
-    eligible_cpgs,
-    by = c(
-      "chr",
-      "start"
+  # Each sample contains methylated counts X out of total coverage N.
+  # makeBSseqData aligns genomic loci and represents missing coverage as zero.
+  sample_data <- lapply(sample_ids, function(sample_id) {
+    as.data.frame(
+      dat[
+        id == sample_id,
+        .(
+          chr,
+          pos = start,
+          N = readCount,
+          X = hitCount
+        )
+      ]
     )
-  )
+  })
 
-  # CpG rows in stable genomic order
-  loci <- unique(
-    eligible_cpgs[
-      order(
-        chr,
-        start
-      )
-    ]
-  )
-
-  loci[
-    ,
-    locus_id := paste(
-      chr,
-      start,
-      sep = ":"
-    )
-  ]
-
-  dat[
-    ,
-    locus_id := paste(
-      chr,
-      start,
-      sep = ":"
-    )
-  ]
-
-  # M = methylated reads
-  methylated <- dcast(
-    dat,
-    locus_id ~ id,
-    value.var = "hitCount"
-  )
-
-  # Cov = total reads
-  coverage <- dcast(
-    dat,
-    locus_id ~ id,
-    value.var = "readCount"
-  )
-
-  # Ensure all eligible loci are represented
-  methylated <- merge(
-    loci[
-      ,
-      .(
-        locus_id
-      )
-    ],
-    methylated,
-    by = "locus_id",
-    all.x = TRUE
-  )
-
-  coverage <- merge(
-    loci[
-      ,
-      .(
-        locus_id
-      )
-    ],
-    coverage,
-    by = "locus_id",
-    all.x = TRUE
-  )
-
-  # Put columns in metadata order
-  methylated <- methylated[
-    ,
-    c(
-      "locus_id",
-      sample_ids
-    ),
-    with = FALSE
-  ]
-
-  coverage <- coverage[
-    ,
-    c(
-      "locus_id",
-      sample_ids
-    ),
-    with = FALSE
-  ]
-
-  M <- as.matrix(
-    methylated[
-      ,
-      -1,
-      with = FALSE
-    ]
-  )
-
-  Cov <- as.matrix(
-    coverage[
-      ,
-      -1,
-      with = FALSE
-    ]
-  )
-
-  storage.mode(M) <- "integer"
-  storage.mode(Cov) <- "integer"
-
-  # DSS/BSseq represents absent RRBS observations as zero coverage.
-  M[is.na(M)] <- 0L
-  Cov[is.na(Cov)] <- 0L
-
-  stopifnot(
-    all(M <= Cov),
-    all(M >= 0),
-    all(Cov >= 0)
-  )
-
-  loci <- loci[
-    match(
-      methylated$locus_id,
-      locus_id
-    )
-  ]
-
-  bs <- BSseq(
-    chr = loci$chr,
-    pos = loci$start,
-    M = M,
-    Cov = Cov,
+  bs <- DSS::makeBSseqData(
+    sample_data,
     sampleNames = sample_ids
   )
 
-  group_vector <- metadata[
-    match(
-      sample_ids,
-      id
-    ),
-    get(group_col)
+  stopifnot(
+    identical(colnames(bs), sample_ids),
+    nrow(bs) == nrow(eligible)
+  )
+
+  rm(sample_data, dat)
+  gc()
+
+  cat("\n", group_1, " vs ", group_2, "\n", sep = "")
+
+  fit <- DSS::DMLtest(
+    bs,
+    group1 = which(pair_metadata$group == group_1),
+    group2 = which(pair_metadata$group == group_2),
+    smoothing = FALSE
+  )
+
+  result <- as.data.table(fit)
+
+  stopifnot(
+    all(
+      c("chr", "pos", "mu1", "mu2", "diff", "pval", "fdr") %in%
+        names(result)
+    )
+  )
+
+  result[
+    ,
+    `:=`(
+      comparison = paste(group_1, "vs", group_2),
+      abs_diff = abs(diff)
+    )
   ]
 
-  list(
-    bs = bs,
-    group = group_vector,
-    metadata = metadata
-  )
-}
+  setorder(result, fdr, -abs_diff)
 
-# -------------------------------------------------------------------------
-# Helper: run a two-group DSS comparison
-# -------------------------------------------------------------------------
-
-run_dss_comparison <- function(
-  rrbs_data,
-  metadata,
-  group_col,
-  group_1,
-  group_2,
-  eligible_cpgs,
-  output_file
-) {
-
-  cat(
-    "\n",
-    group_1,
-    " vs ",
-    group_2,
-    "\n",
-    sep = ""
+  fwrite(
+    result,
+    file.path(output_dir, output_file),
+    sep = "\t"
   )
 
-  bs_data <- make_bsseq(
-    rrbs_data = rrbs_data,
-    metadata = metadata,
-    group_col = group_col,
+  data.table(
     group_1 = group_1,
+    n_group_1 = sum(pair_metadata$group == group_1),
     group_2 = group_2,
-    eligible_cpgs = eligible_cpgs
+    n_group_2 = sum(pair_metadata$group == group_2),
+    n_eligible_cpgs = nrow(eligible),
+    n_valid_tests = sum(is.finite(result$pval)),
+    fdr_05 = sum(result$fdr < 0.05, na.rm = TRUE),
+    fdr_05_delta_10 = sum(
+      result$fdr < 0.05 & result$abs_diff >= 0.10,
+      na.rm = TRUE
+    )
   )
-
-  group_vector <- bs_data$group
-
-  cat(
-    "Samples in ",
-    group_1,
-    ": ",
-    sum(group_vector == group_1),
-    "\n",
-    sep = ""
-  )
-
-  cat(
-    "Samples in ",
-    group_2,
-    ": ",
-    sum(group_vector == group_2),
-    "\n",
-    sep = ""
-  )
-
-  # DSS requires group labels 1 and 2
-  dss_group <- ifelse(
-    group_vector == group_1,
-    1,
-    2
-  )
-
-fit <- DMLtest(
-  bs_data$bs,
-  group1 = which(dss_group == 1),
-  group2 = which(dss_group == 2),
-  smoothing = FALSE
-)
-
-result <- as.data.table(fit)
-
-cat("\nDSS result columns:\n")
-print(names(result))
-
-stopifnot(
-  all(c(
-    "chr",
-    "pos",
-    "mu1",
-    "mu2",
-    "diff",
-    "pval",
-    "fdr"
-  ) %in% names(result))
-)
-
-result[
-  ,
-  comparison := paste(
-    group_1,
-    "vs",
-    group_2
-  )
-]
-
-result[
-  ,
-  abs_diff := abs(diff)
-]
-
-setorder(
-  result,
-  fdr,
-  -abs_diff
-)
-
-write_tsv(
-  as_tibble(result),
-  output_file
-)
-
-cat(
-  "CpGs tested: ",
-  format(nrow(result), big.mark = ","),
-  "\n",
-  "FDR < 0.05: ",
-  sum(result$fdr < 0.05, na.rm = TRUE),
-  "\n",
-  "FDR < 0.05 and absolute methylation difference >= 0.10: ",
-  sum(
-    result$fdr < 0.05 &
-      result$abs_diff >= 0.10,
-    na.rm = TRUE
-  ),
-  "\n",
-  sep = ""
-)
-
-result
 }
-# =========================================================================
-# Comparison 1
-# Radiation necrosis diagnosis vs recurrent tumor
-#
-# Exploratory because the radiation-necrosis group contains only four
-# samples.
-# =========================================================================
-
-cat("\nComparison 1 prevalence filtering\n")
-
-prevalence_1 <- get_eligible_cpgs(
-  rrbs_data = rrbs,
-  metadata = comparison_1,
-  group_col = "comparison_1",
-  threshold = prevalence_threshold
-)
-
-eligible_cpg_1 <- prevalence_1$eligible
-
-cat(
-  "CpGs passing >=50% prevalence in both groups: ",
-  format(nrow(eligible_cpg_1), big.mark = ","),
-  "\n",
-  sep = ""
-)
-
-stopifnot(
-  nrow(eligible_cpg_1) > 0
-)
-
-dm_1 <- run_dss_comparison(
-  rrbs_data = rrbs,
-  metadata = comparison_1,
-  group_col = "comparison_1",
-  group_1 = "Radiation necrosis",
-  group_2 = "Recurrent tumor",
-  eligible_cpgs = eligible_cpg_1,
-  output_file =
-    "results/differential_methylation/radnec_diagnosis_vs_recurrent.tsv"
-)
-
-# =========================================================================
-# Comparison 2
-# Necrosis phenotype
-# =========================================================================
-
-cat("\nComparison 2 prevalence filtering\n")
-
-prevalence_2 <- get_eligible_cpgs(
-  rrbs_data = rrbs,
-  metadata = comparison_2,
-  group_col = "comparison_2",
-  threshold = prevalence_threshold
-)
-
-eligible_cpg_2 <- prevalence_2$eligible
-
-cat(
-  "CpGs passing >=50% prevalence in all three groups: ",
-  format(nrow(eligible_cpg_2), big.mark = ","),
-  "\n",
-  sep = ""
-)
-
-# This should reproduce the QC result (~42,516 CpGs)
-stopifnot(
-  nrow(eligible_cpg_2) > 0
-)
 
 # -------------------------------------------------------------------------
-# Radiation necrosis vs neither
+# Define all seven pairwise tests
 # -------------------------------------------------------------------------
 
-dm_radnec_vs_neither <- run_dss_comparison(
-  rrbs_data = rrbs,
-  metadata = comparison_2,
-  group_col = "comparison_2",
-  group_1 = "Radiation necrosis",
-  group_2 = "Neither",
-  eligible_cpgs = eligible_cpg_2,
-  output_file =
-    "results/differential_methylation/radnec_vs_neither.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Radiation necrosis vs pseudopalisading necrosis
-# -------------------------------------------------------------------------
-
-dm_radnec_vs_pseudo <- run_dss_comparison(
-  rrbs_data = rrbs,
-  metadata = comparison_2,
-  group_col = "comparison_2",
-  group_1 = "Radiation necrosis",
-  group_2 = "Pseudopalisading necrosis",
-  eligible_cpgs = eligible_cpg_2,
-  output_file =
-    "results/differential_methylation/radnec_vs_pseudopalisading.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Pseudopalisading necrosis vs neither
-# -------------------------------------------------------------------------
-
-dm_pseudo_vs_neither <- run_dss_comparison(
-  rrbs_data = rrbs,
-  metadata = comparison_2,
-  group_col = "comparison_2",
-  group_1 = "Pseudopalisading necrosis",
-  group_2 = "Neither",
-  eligible_cpgs = eligible_cpg_2,
-  output_file =
-    "results/differential_methylation/pseudopalisading_vs_neither.tsv"
-)
-
-# =========================================================================
-# Comparison 3
-# Radiation necrosis vs pseudopalisading necrosis among samples with
-# >=5% histologically segmented necrotic tissue
-# =========================================================================
-
-comparison_3 <- read_tsv(
-  "results/comparisons/high_necrosis_radnec_vs_pseudopalisading.tsv",
-  show_col_types = FALSE
-)
-
-stopifnot(
-  all(comparison_3$surgery == 2),
-  !anyDuplicated(comparison_3$id),
-  all(comparison_3$`Relative share necrosis` >= 0.05)
-)
-
-cat("\nComparison 3 sample counts:\n")
-
-comparison_3_counts <- comparison_3 |>
-  dplyr::count(
-    comparison_3,
-    name = "n_samples"
-  )
-
-print(comparison_3_counts)
-
-# -------------------------------------------------------------------------
-# 50% prevalence filtering
-# -------------------------------------------------------------------------
-
-cat("\nComparison 3 prevalence filtering\n")
-
-prevalence_3 <- get_eligible_cpgs(
-  rrbs_data = rrbs,
-  metadata = comparison_3,
-  group_col = "comparison_3",
-  threshold = prevalence_threshold
-)
-
-eligible_cpg_3 <- prevalence_3$eligible
-
-cat(
-  "CpGs passing >=50% prevalence in both groups: ",
-  format(nrow(eligible_cpg_3), big.mark = ","),
-  "\n",
-  sep = ""
-)
-
-stopifnot(
-  nrow(eligible_cpg_3) > 0
-)
-
-# -------------------------------------------------------------------------
-# DSS:
-# Radiation necrosis vs pseudopalisading necrosis
-# -------------------------------------------------------------------------
-
-dm_high_necrosis <- run_dss_comparison(
-  rrbs_data = rrbs,
-  metadata = comparison_3,
-  group_col = "comparison_3",
-  group_1 = "Radiation necrosis",
-  group_2 = "Pseudopalisading necrosis",
-  eligible_cpgs = eligible_cpg_3,
-  output_file =
-    "results/differential_methylation/high_necrosis_radnec_vs_pseudopalisading.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Save eligible CpGs
-# -------------------------------------------------------------------------
-
-write_tsv(
-  as_tibble(eligible_cpg_3),
-  "results/differential_methylation/comparison_3_eligible_cpgs.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Summary
-# -------------------------------------------------------------------------
-
-comparison_3_summary <- tibble(
-  comparison =
-    "RN vs pseudopalisading, >=5% necrotic tissue",
-
-  n_radnec =
-    sum(comparison_3$comparison_3 == "Radiation necrosis"),
-
-  n_pseudopalisading =
-    sum(
-      comparison_3$comparison_3 ==
-        "Pseudopalisading necrosis"
-    ),
-
-  n_cpg_tested =
-    nrow(dm_high_necrosis),
-
-  fdr_05 =
-    sum(
-      dm_high_necrosis$fdr < 0.05,
-      na.rm = TRUE
-    ),
-
-  fdr_05_delta_10 =
-    sum(
-      dm_high_necrosis$fdr < 0.05 &
-        dm_high_necrosis$abs_diff >= 0.10,
-      na.rm = TRUE
-    )
-)
-
-cat("\nComparison 3 differential methylation summary:\n")
-print(comparison_3_summary)
-
-write_tsv(
-  comparison_3_summary,
-  "results/differential_methylation/high_necrosis_summary.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Save eligible CpGs
-# -------------------------------------------------------------------------
-
-write_tsv(
-  as_tibble(eligible_cpg_1),
-  "results/differential_methylation/comparison_1_eligible_cpgs.tsv"
-)
-
-write_tsv(
-  as_tibble(eligible_cpg_2),
-  "results/differential_methylation/comparison_2_eligible_cpgs.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Summary
-# -------------------------------------------------------------------------
-
-summary_results <- tibble(
-  comparison = c(
-    "RN diagnosis vs recurrent tumor",
-    "RN vs neither",
-    "RN vs pseudopalisading",
-    "Pseudopalisading vs neither"
+contrasts <- data.table(
+  cohort = c(
+    "diagnosis",
+    rep("necrosis_type", 3),
+    rep("high_necrosis", 3)
   ),
 
-  n_cpg_tested = c(
-    nrow(dm_1),
-    nrow(dm_radnec_vs_neither),
-    nrow(dm_radnec_vs_pseudo),
-    nrow(dm_pseudo_vs_neither)
+  group_1 = c(
+    "Radiation necrosis",
+    "Radiation necrosis",
+    "Radiation necrosis",
+    "Pseudopalisading necrosis",
+    "Radiation necrosis",
+    "Radiation necrosis",
+    "Pseudopalisading necrosis"
   ),
 
-  fdr_05 = c(
-    sum(
-      dm_1$fdr < 0.05,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_radnec_vs_neither$fdr < 0.05,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_radnec_vs_pseudo$fdr < 0.05,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_pseudo_vs_neither$fdr < 0.05,
-      na.rm = TRUE
-    )
+  group_2 = c(
+    "Recurrent tumor",
+    "Neither",
+    "Pseudopalisading necrosis",
+    "Neither",
+    "Neither",
+    "Pseudopalisading necrosis",
+    "Neither"
   ),
 
-  fdr_05_delta_10 = c(
-    sum(
-      dm_1$fdr < 0.05 &
-        dm_1$abs_diff >= 0.10,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_radnec_vs_neither$fdr < 0.05 &
-        dm_radnec_vs_neither$abs_diff >= 0.10,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_radnec_vs_pseudo$fdr < 0.05 &
-        dm_radnec_vs_pseudo$abs_diff >= 0.10,
-      na.rm = TRUE
-    ),
-    sum(
-      dm_pseudo_vs_neither$fdr < 0.05 &
-        dm_pseudo_vs_neither$abs_diff >= 0.10,
-      na.rm = TRUE
-    )
+  filename = c(
+    "radnec_diagnosis_vs_recurrent.tsv",
+    "radnec_vs_neither.tsv",
+    "radnec_vs_pseudopalisading.tsv",
+    "pseudopalisading_vs_neither.tsv",
+    "high_necrosis_radnec_vs_neither.tsv",
+    "high_necrosis_radnec_vs_pseudopalisading.tsv",
+    "high_necrosis_pseudopalisading_vs_neither.tsv"
   )
 )
 
-cat("\nDifferential methylation summary:\n")
-print(summary_results)
+# -------------------------------------------------------------------------
+# Run each cohort with its own shared eligible CpG set
+# -------------------------------------------------------------------------
 
-write_tsv(
-  summary_results,
-  "results/differential_methylation/summary.tsv"
+summaries <- list()
+
+for (cohort_name in names(cohorts)) {
+
+  cat("\nCohort: ", cohort_name, "\n", sep = "")
+
+  cohort_metadata <- cohorts[[cohort_name]]
+  eligible <- get_eligible_cpgs(cohort_metadata)
+
+  if (nrow(eligible) == 0L) {
+    stop("No eligible CpGs for cohort: ", cohort_name)
+  }
+
+  cat(
+    "Eligible CpGs: ",
+    format(nrow(eligible), big.mark = ","),
+    "\n",
+    sep = ""
+  )
+
+  fwrite(
+    eligible,
+    file.path(
+      output_dir,
+      paste0(cohort_name, "_eligible_cpgs.tsv")
+    ),
+    sep = "\t"
+  )
+
+  cohort_contrasts <- contrasts[cohort == cohort_name]
+
+  for (i in seq_len(nrow(cohort_contrasts))) {
+
+    contrast <- cohort_contrasts[i]
+
+    summary_row <- run_comparison(
+      cohort_metadata = cohort_metadata,
+      eligible = eligible,
+      group_1 = contrast$group_1,
+      group_2 = contrast$group_2,
+      output_file = contrast$filename
+    )
+
+    summary_row[
+      ,
+      `:=`(
+        cohort = cohort_name,
+        result_file = contrast$filename
+      )
+    ]
+
+    summaries[[length(summaries) + 1L]] <- summary_row
+
+    # Update after every completed comparison to preserve partial progress.
+    fwrite(
+      rbindlist(summaries),
+      file.path(output_dir, "summary.tsv"),
+      sep = "\t"
+    )
+
+    print(summary_row)
+    gc()
+  }
+}
+
+capture.output(
+  sessionInfo(),
+  file = file.path(output_dir, "sessionInfo.txt")
 )
 
-
-
-cat("\nDifferential methylation analysis complete.\n")
+cat("\nAll seven categorical comparisons complete.\n")
