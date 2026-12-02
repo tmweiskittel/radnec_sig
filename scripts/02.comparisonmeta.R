@@ -5,20 +5,15 @@ library(readr)
 # Setup
 # -------------------------------------------------------------------------
 
+output_dir <- "results/comparisons"
+
 dir.create(
-  "results/comparisons",
+  output_dir,
   recursive = TRUE,
   showWarnings = FALSE
 )
 
-# -------------------------------------------------------------------------
-# Read metadata and define first-recurrence cohort
-# -------------------------------------------------------------------------
-
-meta <- read_tsv(
-  "meta/GBMatch_sampleAnnotation (1).tsv",
-  show_col_types = FALSE
-)
+necrosis_threshold <- 0.05
 
 included_diagnoses <- c(
   "GBM classic",
@@ -27,318 +22,215 @@ included_diagnoses <- c(
   "Radiation necrosis"
 )
 
-# Restrict all subsequent analyses to first-recurrence GBM-related specimens
-first_recurrence <- meta |>
-  filter(
+# -------------------------------------------------------------------------
+# Read metadata and immediately restrict to first recurrence
+# -------------------------------------------------------------------------
+
+metadata <- readr::read_tsv(
+  "meta/GBMatch_sampleAnnotation (1).tsv",
+  show_col_types = FALSE
+) |>
+  dplyr::filter(
     surgery == 2,
     category == "GBMatch",
     WHO2016_classification %in% included_diagnoses
+  )
+
+stopifnot(
+  nrow(metadata) > 0L,
+  !anyNA(metadata$id),
+  !anyNA(metadata$patID),
+  !anyDuplicated(metadata$id)
+)
+
+# Match the independence requirement in the differential-methylation script.
+repeated_patients <- metadata |>
+  dplyr::count(
+    patID,
+    name = "n_samples"
   ) |>
-  mutate(
-    radnec = case_when(
+  dplyr::filter(n_samples > 1L)
+
+if (nrow(repeated_patients) > 0L) {
+  print(repeated_patients)
+  stop(
+    "Repeated patients require a specimen-selection rule or another model."
+  )
+}
+
+# -------------------------------------------------------------------------
+# Define pathology flags and mutually exclusive necrosis classes
+#
+# Missing annotations remain missing.
+# "Abundant" counts as pseudopalisading-positive.
+# "Neither" requires both flags explicitly absent.
+# -------------------------------------------------------------------------
+
+metadata <- metadata |>
+  dplyr::mutate(
+    radnec = dplyr::case_when(
       `Radiation necrosis` == "Present" ~ TRUE,
       `Radiation necrosis` == "Absent" ~ FALSE,
       TRUE ~ NA
     ),
-    pseudopalisading = case_when(
-      `Pseudopalisading necrosis` %in% c(
-        "Present",
-        "Abundant"
-      ) ~ TRUE,
+    pseudopalisading = dplyr::case_when(
+      `Pseudopalisading necrosis` %in% c("Present", "Abundant") ~ TRUE,
       `Pseudopalisading necrosis` == "Absent" ~ FALSE,
       TRUE ~ NA
+    ),
+    necrosis_class = dplyr::case_when(
+      radnec & !pseudopalisading ~ "Radiation necrosis",
+      !radnec & pseudopalisading ~ "Pseudopalisading necrosis",
+      !radnec & !pseudopalisading ~ "Neither",
+      radnec & pseudopalisading ~ "Both",
+      TRUE ~ NA_character_
     )
   )
 
-# Confirm cohort restriction
-stopifnot(
-  all(first_recurrence$surgery == 2)
-)
-
-cat(
-  "\nFirst-recurrence GBM-related cohort:\n",
-  "Samples: ", nrow(first_recurrence), "\n",
-  "Patients: ", n_distinct(first_recurrence$patID), "\n",
-  sep = ""
-)
-
-first_recurrence |>
-  count(
-    WHO2016_classification,
-    name = "n_samples"
-  ) |>
-  print()
-
 # -------------------------------------------------------------------------
-# Comparison 1:
-# Radiation necrosis diagnosis vs first-recurrence tumor
-# without annotated radiation necrosis
+# Comparison 1: WHO RN diagnosis versus tumor without annotated RN
+#
+# RN cases are defined by WHO diagnosis, independently of their H&E flag.
+# Tumor controls require an explicitly absent RN H&E flag.
 # -------------------------------------------------------------------------
 
-comparison_1 <- first_recurrence |>
-  mutate(
-    comparison_1 = case_when(
-
-      # Pathologist diagnosis of radiation necrosis
+comparison_1 <- metadata |>
+  dplyr::mutate(
+    group = dplyr::case_when(
       WHO2016_classification == "Radiation necrosis" ~
         "Radiation necrosis",
 
-      # First-recurrence tumor with explicitly absent RN annotation
-      WHO2016_classification != "Radiation necrosis" &
-        radnec == FALSE ~
+      WHO2016_classification != "Radiation necrosis" & !radnec ~
         "Recurrent tumor",
 
       TRUE ~ NA_character_
     )
   ) |>
-  filter(
-    !is.na(comparison_1)
-  ) |>
-  mutate(
-    comparison_1 = factor(
-      comparison_1,
-      levels = c(
-        "Recurrent tumor",
-        "Radiation necrosis"
-      )
+  dplyr::filter(!is.na(group))
+
+# -------------------------------------------------------------------------
+# Comparison 2: exclusive necrosis phenotypes, no percentage cutoff
+#
+# All three pairwise comparisons are performed downstream.
+# Both-positive and missing-annotation specimens are excluded.
+# -------------------------------------------------------------------------
+
+comparison_2 <- metadata |>
+  dplyr::filter(
+    necrosis_class %in% c(
+      "Radiation necrosis",
+      "Pseudopalisading necrosis",
+      "Neither"
     )
+  ) |>
+  dplyr::mutate(
+    group = necrosis_class
   )
 
-# Confirm all comparison samples are from surgery 2
+# -------------------------------------------------------------------------
+# Comparison 3: >=5% in necrosis-positive groups plus neither controls
+#
+# RN-only and pseudopalisading-only specimens require a measured fraction
+# >=0.05. Neither controls have no percentage cutoff.
+# All three pairwise comparisons are performed downstream.
+# -------------------------------------------------------------------------
+
+comparison_3 <- comparison_2 |>
+  dplyr::filter(
+    group == "Neither" |
+      (
+        group %in% c(
+          "Radiation necrosis",
+          "Pseudopalisading necrosis"
+        ) &
+          is.finite(`Relative share necrosis`) &
+          `Relative share necrosis` >= necrosis_threshold
+      )
+  )
+
 stopifnot(
-  all(comparison_1$surgery == 2)
+  all(
+    comparison_3$group == "Neither" |
+      (
+        is.finite(comparison_3$`Relative share necrosis`) &
+          comparison_3$`Relative share necrosis` >= necrosis_threshold
+      )
+  ),
+  setequal(
+    comparison_3$id[comparison_3$group == "Neither"],
+    comparison_2$id[comparison_2$group == "Neither"]
+  )
 )
 
-# Sample counts
-comparison_1_counts <- comparison_1 |>
-  count(
-    comparison_1,
-    name = "n_samples"
+# -------------------------------------------------------------------------
+# Save exact analysis metadata
+#
+# Names and group-column convention match 04.differential_meth.R.
+# -------------------------------------------------------------------------
+
+cohorts <- list(
+  diagnosis = comparison_1,
+  necrosis_type = comparison_2,
+  high_necrosis = comparison_3
+)
+
+for (cohort_name in names(cohorts)) {
+
+  readr::write_tsv(
+    cohorts[[cohort_name]],
+    file.path(
+      output_dir,
+      paste0(cohort_name, "_analysis_metadata.tsv")
+    )
   )
+}
 
-cat("\nComparison 1:\n")
-print(comparison_1_counts)
+# -------------------------------------------------------------------------
+# Consolidated sample and patient counts
+# -------------------------------------------------------------------------
 
-# Patient counts
+sample_counts <- dplyr::bind_rows(
+  lapply(names(cohorts), function(cohort_name) {
+
+    cohorts[[cohort_name]] |>
+      dplyr::group_by(group) |>
+      dplyr::summarise(
+        n_samples = dplyr::n(),
+        n_patients = dplyr::n_distinct(patID),
+        .groups = "drop"
+      ) |>
+      dplyr::mutate(
+        cohort = cohort_name
+      ) |>
+      dplyr::select(
+        cohort,
+        group,
+        n_samples,
+        n_patients
+      )
+  })
+)
+
+print(sample_counts, n = Inf)
+
+readr::write_tsv(
+  sample_counts,
+  file.path(output_dir, "sample_counts.tsv")
+)
+
+# -------------------------------------------------------------------------
+# QA: pathology flags in WHO-diagnosed RN cases
+# -------------------------------------------------------------------------
+
+cat("\nWHO-diagnosed radiation necrosis: pathology flags\n")
+
 comparison_1 |>
-  group_by(comparison_1) |>
-  summarise(
-    n_samples = n(),
-    n_patients = n_distinct(patID),
-    .groups = "drop"
-  ) |>
-  print()
-
-# Check pathology annotations among WHO-diagnosed RN samples
-cat("\nRadiation necrosis diagnosis pathology annotations:\n")
-
-comparison_1 |>
-  filter(
-    comparison_1 == "Radiation necrosis"
-  ) |>
-  count(
+  dplyr::filter(group == "Radiation necrosis") |>
+  dplyr::count(
     `Radiation necrosis`,
-    `Pseudopalisading necrosis`
-  ) |>
-  print()
-
-# -------------------------------------------------------------------------
-# Comparison 2:
-# Radiation necrosis vs pseudopalisading necrosis vs neither
-# at first recurrence
-# -------------------------------------------------------------------------
-
-comparison_2 <- first_recurrence |>
-  mutate(
-    comparison_2 = case_when(
-
-      # Radiation necrosis without pseudopalisading necrosis
-      radnec == TRUE &
-        pseudopalisading == FALSE ~
-        "Radiation necrosis",
-
-      # Pseudopalisading necrosis without radiation necrosis
-      radnec == FALSE &
-        pseudopalisading == TRUE ~
-        "Pseudopalisading necrosis",
-
-      # Neither form of necrosis annotated
-      radnec == FALSE &
-        pseudopalisading == FALSE ~
-        "Neither",
-
-      # Both-positive and missing annotations are excluded
-      TRUE ~ NA_character_
-    )
-  ) |>
-  filter(
-    !is.na(comparison_2)
-  ) |>
-  mutate(
-    comparison_2 = factor(
-      comparison_2,
-      levels = c(
-        "Neither",
-        "Pseudopalisading necrosis",
-        "Radiation necrosis"
-      )
-    )
-  )
-
-# Confirm all comparison samples are from surgery 2
-stopifnot(
-  all(comparison_2$surgery == 2)
-)
-
-# Sample counts
-comparison_2_counts <- comparison_2 |>
-  count(
-    comparison_2,
+    `Pseudopalisading necrosis`,
     name = "n_samples"
-  )
-
-cat("\nComparison 2:\n")
-print(comparison_2_counts)
-
-# Patient counts
-comparison_2 |>
-  group_by(comparison_2) |>
-  summarise(
-    n_samples = n(),
-    n_patients = n_distinct(patID),
-    .groups = "drop"
   ) |>
-  print()
-
-# -------------------------------------------------------------------------
-# Comparison 3:
-# Necrosis type among samples with substantial necrotic tissue
-# -------------------------------------------------------------------------
-
-necrosis_threshold <- 0.05
-
-comparison_3 <- first_recurrence |>
-  mutate(
-    comparison_3 = case_when(
-
-      radnec == TRUE &
-        pseudopalisading == FALSE &
-        `Relative share necrosis` >= necrosis_threshold ~
-        "Radiation necrosis",
-
-      radnec == FALSE &
-        pseudopalisading == TRUE &
-        `Relative share necrosis` >= necrosis_threshold ~
-        "Pseudopalisading necrosis",
-
-      TRUE ~ NA_character_
-    )
-  ) |>
-  filter(
-    !is.na(comparison_3)
-  ) |>
-  mutate(
-    comparison_3 = factor(
-      comparison_3,
-      levels = c(
-        "Pseudopalisading necrosis",
-        "Radiation necrosis"
-      )
-    )
-  )
-
-cat("\nComparison 3: >=5% necrotic tissue\n")
-
-comparison_3 |>
-  group_by(comparison_3) |>
-  summarise(
-    n_samples = n(),
-    median_necrosis = median(`Relative share necrosis`),
-    min_necrosis = min(`Relative share necrosis`),
-    max_necrosis = max(`Relative share necrosis`),
-    .groups = "drop"
-  ) |>
-  print()
-
-comparison_3_counts <- comparison_3 |>
-  count(
-    comparison_3,
-    name = "n_samples"
-  )
-
-write_tsv(
-  comparison_3 |>
-    select(
-      patID,
-      surgery,
-      id,
-      WHO2016_classification,
-      `Radiation necrosis`,
-      `Pseudopalisading necrosis`,
-      `Relative share necrosis`,
-      comparison_3
-    ),
-  "results/comparisons/high_necrosis_radnec_vs_pseudopalisading.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Save comparison definitions
-# -------------------------------------------------------------------------
-
-comparison_counts <- bind_rows(
-  comparison_1_counts |>
-    transmute(
-      comparison = "Radiation necrosis diagnosis vs first-recurrence tumor",
-      group = as.character(comparison_1),
-      n_samples
-    ),
-
-  comparison_2_counts |>
-    transmute(
-      comparison = "Necrosis type at first recurrence",
-      group = as.character(comparison_2),
-      n_samples
-    ),
-
-  comparison_3_counts |>
-    transmute(
-      comparison = "Necrosis type with >=5% necrotic tissue",
-      group = as.character(comparison_3),
-      n_samples
-    )
-)
-
-write_tsv(
-  comparison_counts,
-  "results/comparisons/sample_counts.tsv"
-)
-
-write_tsv(
-  comparison_1 |>
-    select(
-      patID,
-      surgery,
-      id,
-      WHO2016_classification,
-      `Radiation necrosis`,
-      `Pseudopalisading necrosis`,
-      comparison_1
-    ),
-  "results/comparisons/radnec_vs_recurrent.tsv"
-)
-
-write_tsv(
-  comparison_2 |>
-    select(
-      patID,
-      surgery,
-      id,
-      WHO2016_classification,
-      `Radiation necrosis`,
-      `Pseudopalisading necrosis`,
-      comparison_2
-    ),
-  "results/comparisons/necrosis_type.tsv"
-)
+  print(n = Inf)
 
 cat("\nComparison metadata complete.\n")
