@@ -368,3 +368,72 @@ cat(
   "\n",
   sep = ""
 )
+
+# -------------------------------------------------------------------------
+# UpSet plot: significant CpG overlap among jointly tested loci
+# -------------------------------------------------------------------------
+
+library(ggplot2)
+library(ComplexUpset)
+
+upset_data <- as.data.frame(
+  overlap[
+    n_analyses_tested == 3L &
+      n_analyses_significant > 0L,
+    .(
+      RN = rn_significant,
+      Pseudopalisading = pseudopalisading_significant,
+      Combined = combined_significant
+    )
+  ]
+)
+
+if (nrow(upset_data) == 0L) {
+
+  message(
+    "No significant CpGs among loci tested in all three analyses; ",
+    "UpSet plot not generated."
+  )
+
+} else {
+
+  p_upset <- ComplexUpset::upset(
+    upset_data,
+    intersect = c("RN", "Pseudopalisading", "Combined"),
+    name = "Analysis",
+    min_size = 1,
+    sort_sets = FALSE,
+    width_ratio = 0.25,
+    base_annotations = list(
+      "Significant CpGs" =
+        ComplexUpset::intersection_size(counts = FALSE) +
+        labs(y = "Significant CpGs")
+    ),
+    themes = list(
+      default = theme_classic(base_size = 12)
+    )
+  )
+
+  # Display on the active graphics device in an interactive R session.
+  if (interactive()) {
+    print(p_upset)
+  }
+
+  ggsave(
+    filename = file.path(
+      output_dir,
+      "continuous_necrosis_upset.png"
+    ),
+    plot = p_upset,
+    width = 8,
+    height = 5,
+    units = "in",
+    dpi = 300,
+    bg = "white"
+  )
+
+  message(
+    "Saved: ",
+    file.path(output_dir, "continuous_necrosis_upset.png")
+  )
+}
