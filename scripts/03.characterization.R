@@ -128,7 +128,7 @@ for (cohort_name in cohort_names) {
     , .(
       n_samples = .N, n_patients = uniqueN(patID),
       min_cpg = min(n_cpg), q1_cpg = as.numeric(quantile(n_cpg, 0.25)),
-      median_cpg = median(n_cpg), q3_cpg = as.numeric(quantile(n_cpg, 0.75)),
+      median_cpg = as.numeric(median(n_cpg)), q3_cpg = as.numeric(quantile(n_cpg, 0.75)),
       max_cpg = max(n_cpg)
     ), by = group
   ]
