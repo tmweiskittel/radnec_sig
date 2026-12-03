@@ -1,539 +1,215 @@
 library(data.table)
-library(dplyr)
-library(readr)
-library(tibble)
 
-# -------------------------------------------------------------------------
-# Setup
-# -------------------------------------------------------------------------
+# Run after 02.comparisonmeta.R, from the repository root.
+# Only the categorical-cohort union is characterized; no full-cohort metrics.
+output_dir <- "results/methylation_qc"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+thresholds <- c(0.25, 0.50, 0.75, 0.90)
+cohort_names <- c("diagnosis", "necrosis_type", "high_necrosis")
 
-dir.create(
-  "results/methylation_qc",
-  recursive = TRUE,
-  showWarnings = FALSE
+expected_groups <- list(
+  diagnosis = c("Radiation necrosis", "Recurrent tumor"),
+  necrosis_type = c("Radiation necrosis", "Pseudopalisading necrosis", "Neither"),
+  high_necrosis = c("Radiation necrosis", "Pseudopalisading necrosis", "Neither")
+)
+included_diagnoses <- c(
+  "GBM classic", "GBM giant cell", "Gliosarcoma", "Radiation necrosis"
 )
 
-# -------------------------------------------------------------------------
-# Load comparison definitions
-# -------------------------------------------------------------------------
-
-comparison_1 <- read_tsv(
-  "results/comparisons/radnec_vs_recurrent.tsv",
-  show_col_types = FALSE
-)
-
-comparison_2 <- read_tsv(
-  "results/comparisons/necrosis_type.tsv",
-  show_col_types = FALSE
-)
-
-# Sample IDs included in either comparison
-comparison_ids <- unique(c(
-  comparison_1$id,
-  comparison_2$id
-))
-
-# -------------------------------------------------------------------------
-# Load single-CpG RRBS data
-# -------------------------------------------------------------------------
-
-load("data/klughammer/rrbsCg.RData")
-
-stopifnot(
-  exists("ret"),
-  is.data.table(ret)
-)
-
-cat(
-  "\nFull RRBS object\n",
-  "Rows: ", format(nrow(ret), big.mark = ","), "\n",
-  "Samples: ", uniqueN(ret$id), "\n",
-  sep = ""
-)
-
-# -------------------------------------------------------------------------
-# Check sample matching
-# -------------------------------------------------------------------------
-
-sample_match <- data.table(
-  id = comparison_ids,
-  in_rrbs = comparison_ids %in% ret$id
-)
-
-cat("\nSample matching:\n")
-
-print(
-  sample_match[
-    ,
-    .N,
-    by = in_rrbs
-  ]
-)
-
-if (any(!sample_match$in_rrbs)) {
-  cat("\nSamples missing from RRBS data:\n")
-  print(
-    sample_match[in_rrbs == FALSE]
+# Fail rather than silently using obsolete filenames or grouping columns.
+cohorts <- setNames(vector("list", length(cohort_names)), cohort_names)
+for (cohort_name in cohort_names) {
+  filename <- file.path(
+    "results/comparisons", paste0(cohort_name, "_analysis_metadata.tsv")
   )
+  if (!file.exists(filename)) {
+    stop("Run scripts/02.comparisonmeta.R first. Missing file: ", filename)
+  }
+  dat <- fread(file = filename, na.strings = c("", "NA"))
+  required <- c(
+    "id", "patID", "surgery", "category", "WHO2016_classification", "group"
+  )
+  stopifnot(
+    all(required %in% names(dat)), nrow(dat) > 0L,
+    !anyNA(dat$id), !anyNA(dat$patID), !anyNA(dat$group),
+    !anyDuplicated(dat$id),
+    all(dat$surgery == 2), all(dat$category == "GBMatch"),
+    all(dat$WHO2016_classification %in% included_diagnoses),
+    setequal(unique(dat$group), expected_groups[[cohort_name]])
+  )
+  cohorts[[cohort_name]] <- dat[, .(id, patID, group)]
 }
+analysis_ids <- unique(unlist(lapply(cohorts, function(x) x$id), use.names = FALSE))
 
+# Load in a separate environment and immediately discard unneeded samples/columns.
+rrbs_env <- new.env()
+load("data/klughammer/rrbsCg.RData", envir = rrbs_env)
 stopifnot(
-  all(sample_match$in_rrbs)
+  exists("ret", envir = rrbs_env, inherits = FALSE),
+  is.data.table(rrbs_env$ret),
+  all(c("id", "chr", "start", "hitCount", "readCount", "methyl") %in%
+        names(rrbs_env$ret))
 )
-
-# -------------------------------------------------------------------------
-# Restrict RRBS data to samples used in either comparison
-# -------------------------------------------------------------------------
-
-rrbs <- ret[
-  id %in% comparison_ids
+rrbs <- rrbs_env$ret[
+  id %in% analysis_ids, .(id, chr, start, hitCount, readCount, methyl)
 ]
-
-rm(ret)
+rm(rrbs_env)
 gc()
 
-cat(
-  "\nFiltered RRBS object\n",
-  "Rows: ", format(nrow(rrbs), big.mark = ","), "\n",
-  "Samples: ", uniqueN(rrbs$id), "\n",
-  sep = ""
+sample_match <- data.table(id = analysis_ids)
+sample_match[, in_rrbs := id %in% unique(rrbs$id)]
+fwrite(sample_match, file.path(output_dir, "sample_matching.tsv"), sep = "\t")
+if (any(!sample_match$in_rrbs)) {
+  print(sample_match[in_rrbs == FALSE])
+  stop("Analysis samples are missing from RRBS; see sample_matching.tsv.")
+}
+stopifnot(
+  !anyNA(rrbs), all(rrbs$readCount >= 10L),
+  all(rrbs$hitCount >= 0L), all(rrbs$hitCount <= rrbs$readCount),
+  all(is.finite(rrbs$methyl)),
+  all(rrbs$methyl >= 0 & rrbs$methyl <= 1)
 )
+if (anyDuplicated(rrbs, by = c("id", "chr", "start"))) {
+  stop("Duplicate sample/CpG records would inflate coverage; resolve first.")
+}
 
-# -------------------------------------------------------------------------
-# Confirm methylation calculation
-# -------------------------------------------------------------------------
-
-max_methyl_difference <- rrbs[
-  ,
-  max(
-    abs(methyl - hitCount / readCount),
-    na.rm = TRUE
-  )
-]
-
-cat(
-  "\nMaximum difference between supplied methylation and hitCount/readCount: ",
-  max_methyl_difference,
-  "\n",
-  sep = ""
+# Supplied methylation is rounded; counts remain the analysis input.
+max_difference <- rrbs[, max(abs(methyl - hitCount / readCount))]
+fwrite(
+  data.table(max_absolute_methylation_difference = max_difference),
+  file.path(output_dir, "methylation_calculation_check.tsv"), sep = "\t"
 )
-
-# -------------------------------------------------------------------------
-# Sample-level CpG coverage
-# -------------------------------------------------------------------------
+cat("\nMaximum methylation rounding difference: ", max_difference, "\n", sep = "")
+cat(
+  "Analysis-sample RRBS rows: ", format(nrow(rrbs), big.mark = ","),
+  "\nAnalysis samples: ", uniqueN(rrbs$id), "\n", sep = ""
+)
+rrbs[, methyl := NULL]
 
 sample_coverage <- rrbs[
-  ,
-  .(
+  , .(
     n_cpg = .N,
-    median_read_count = median(
-      readCount,
-      na.rm = TRUE
-    ),
-    mean_read_count = mean(
-      readCount,
-      na.rm = TRUE
-    ),
-    min_read_count = min(
-      readCount,
-      na.rm = TRUE
-    ),
-    max_read_count = max(
-      readCount,
-      na.rm = TRUE
+    median_read_count = median(readCount),
+    mean_read_count = mean(readCount),
+    min_read_count = min(readCount),
+    max_read_count = max(readCount)
+  ), by = id
+]
+
+# Overall overlap refers only to the union of current categorical cohorts.
+cpg_overlap <- rrbs[, .(n_samples = uniqueN(id)), by = .(chr, start)]
+fwrite(
+  cpg_overlap[, .(n_cpg = .N), by = n_samples][order(n_samples)],
+  file.path(output_dir, "analysis_union_cpg_overlap.tsv"), sep = "\t"
+)
+cat("\nUnique CpGs in analysis-sample union: ", nrow(cpg_overlap), "\n", sep = "")
+rm(cpg_overlap)
+gc()
+
+# Large RRBS subsets are handled sequentially, not retained for every cohort.
+coverage_summaries <- list()
+prevalence_summaries <- list()
+joint_summaries <- list()
+required_summaries <- list()
+
+for (cohort_name in cohort_names) {
+  cat("\nCohort: ", cohort_name, "\n", sep = "")
+  metadata <- cohorts[[cohort_name]]
+  group_sizes <- metadata[, .(group_n = uniqueN(id)), by = group]
+
+  covered <- merge(metadata, sample_coverage, by = "id", all.x = TRUE)
+  stopifnot(!anyNA(covered$n_cpg))
+  setorder(covered, n_cpg)
+  fwrite(
+    covered, file.path(output_dir, paste0(cohort_name, "_sample_coverage.tsv")),
+    sep = "\t"
+  )
+  summary_dat <- covered[
+    , .(
+      n_samples = .N, n_patients = uniqueN(patID),
+      min_cpg = min(n_cpg), q1_cpg = as.numeric(quantile(n_cpg, 0.25)),
+      median_cpg = median(n_cpg), q3_cpg = as.numeric(quantile(n_cpg, 0.75)),
+      max_cpg = max(n_cpg)
+    ), by = group
+  ]
+  summary_dat[, cohort := cohort_name]
+  coverage_summaries[[cohort_name]] <- summary_dat
+  print(summary_dat)
+  cat("\nLowest-coverage samples:\n")
+  print(head(covered, 20L))
+
+  if (cohort_name == "diagnosis") {
+    fwrite(
+      covered[group == "Radiation necrosis"],
+      file.path(output_dir, "radnec_diagnosis_sample_coverage.tsv"), sep = "\t"
     )
-  ),
-  by = id
-]
-
-# -------------------------------------------------------------------------
-# Sample coverage for comparison 1
-# -------------------------------------------------------------------------
-
-comp1_meta <- comparison_1 |>
-  select(
-    id,
-    comparison_1
-  ) |>
-  distinct()
-
-sample_coverage_1 <- sample_coverage |>
-  as_tibble() |>
-  inner_join(
-    comp1_meta,
-    by = "id"
-  )
-
-coverage_summary_1 <- sample_coverage_1 |>
-  group_by(comparison_1) |>
-  summarise(
-    n_samples = n(),
-    min_cpg = min(n_cpg),
-    q1_cpg = quantile(n_cpg, 0.25),
-    median_cpg = median(n_cpg),
-    q3_cpg = quantile(n_cpg, 0.75),
-    max_cpg = max(n_cpg),
-    .groups = "drop"
-  )
-
-cat("\nComparison 1 sample coverage:\n")
-print(coverage_summary_1)
-
-cat("\nLowest-coverage samples in comparison 1:\n")
-
-sample_coverage_1 |>
-  arrange(n_cpg) |>
-  print(n = 20)
-
-radnec_sample_coverage <- sample_coverage_1 |>
-  filter(comparison_1 == "Radiation necrosis") |>
-  arrange(n_cpg)
-
-cat("\nRadiation necrosis diagnosis samples:\n")
-print(radnec_sample_coverage)
-
-# -------------------------------------------------------------------------
-# Sample coverage for comparison 2
-# -------------------------------------------------------------------------
-
-comp2_meta <- comparison_2 |>
-  select(
-    id,
-    comparison_2
-  ) |>
-  distinct()
-
-sample_coverage_2 <- sample_coverage |>
-  as_tibble() |>
-  inner_join(
-    comp2_meta,
-    by = "id"
-  )
-
-coverage_summary_2 <- sample_coverage_2 |>
-  group_by(comparison_2) |>
-  summarise(
-    n_samples = n(),
-    min_cpg = min(n_cpg),
-    q1_cpg = quantile(n_cpg, 0.25),
-    median_cpg = median(n_cpg),
-    q3_cpg = quantile(n_cpg, 0.75),
-    max_cpg = max(n_cpg),
-    .groups = "drop"
-  )
-
-cat("\nComparison 2 sample coverage:\n")
-print(coverage_summary_2)
-
-cat("\nLowest-coverage samples in comparison 2:\n")
-
-sample_coverage_2 |>
-  arrange(n_cpg) |>
-  print(n = 20)
-
-# -------------------------------------------------------------------------
-# Overall CpG overlap
-# -------------------------------------------------------------------------
-
-cpg_coverage <- rrbs[
-  ,
-  .(
-    n_samples = uniqueN(id)
-  ),
-  by = .(
-    chr,
-    start
-  )
-]
-
-cat("\nOverall CpG coverage across comparison samples:\n")
-print(
-  summary(cpg_coverage$n_samples)
-)
-
-cat(
-  "\nUnique CpGs: ",
-  format(nrow(cpg_coverage), big.mark = ","),
-  "\n",
-  sep = ""
-)
-
-# -------------------------------------------------------------------------
-# CpG prevalence within comparison 1
-# -------------------------------------------------------------------------
-
-rrbs_comp1 <- rrbs[
-  id %in% comp1_meta$id
-]
-
-rrbs_comp1[
-  as.data.table(comp1_meta),
-  comparison_1 := i.comparison_1,
-  on = "id"
-]
-
-cpg_coverage_1 <- rrbs_comp1[
-  ,
-  .(
-    n_samples = uniqueN(id)
-  ),
-  by = .(
-    chr,
-    start,
-    comparison_1
-  )
-]
-
-group_sizes_1 <- as.data.table(
-  comp1_meta |>
-    count(
-      comparison_1,
-      name = "group_n"
-    )
-)
-
-cpg_coverage_1 <- merge(
-  cpg_coverage_1,
-  group_sizes_1,
-  by = "comparison_1"
-)
-
-cpg_coverage_1[
-  ,
-  proportion := n_samples / group_n
-]
-
-prevalence_summary_1 <- cpg_coverage_1[
-  ,
-  .(
-    cpg_25pct = sum(proportion >= 0.25),
-    cpg_50pct = sum(proportion >= 0.50),
-    cpg_75pct = sum(proportion >= 0.75),
-    cpg_90pct = sum(proportion >= 0.90)
-  ),
-  by = comparison_1
-]
-
-cat("\nComparison 1 CpG prevalence:\n")
-print(prevalence_summary_1)
-
-# -------------------------------------------------------------------------
-# CpG prevalence within comparison 2
-# -------------------------------------------------------------------------
-
-rrbs_comp2 <- rrbs[
-  id %in% comp2_meta$id
-]
-
-rrbs_comp2[
-  as.data.table(comp2_meta),
-  comparison_2 := i.comparison_2,
-  on = "id"
-]
-
-cpg_coverage_2 <- rrbs_comp2[
-  ,
-  .(
-    n_samples = uniqueN(id)
-  ),
-  by = .(
-    chr,
-    start,
-    comparison_2
-  )
-]
-
-group_sizes_2 <- as.data.table(
-  comp2_meta |>
-    count(
-      comparison_2,
-      name = "group_n"
-    )
-)
-
-cpg_coverage_2 <- merge(
-  cpg_coverage_2,
-  group_sizes_2,
-  by = "comparison_2"
-)
-
-cpg_coverage_2[
-  ,
-  proportion := n_samples / group_n
-]
-
-prevalence_summary_2 <- cpg_coverage_2[
-  ,
-  .(
-    cpg_25pct = sum(proportion >= 0.25),
-    cpg_50pct = sum(proportion >= 0.50),
-    cpg_75pct = sum(proportion >= 0.75),
-    cpg_90pct = sum(proportion >= 0.90)
-  ),
-  by = comparison_2
-]
-
-cat("\nComparison 2 CpG prevalence:\n")
-print(prevalence_summary_2)
-
-# -------------------------------------------------------------------------
-# Save QC summaries
-# -------------------------------------------------------------------------
-
-write_tsv(
-  sample_coverage_1,
-  "results/methylation_qc/comparison_1_sample_coverage.tsv"
-)
-
-write_tsv(
-  sample_coverage_2,
-  "results/methylation_qc/comparison_2_sample_coverage.tsv"
-)
-
-write_tsv(
-  as_tibble(prevalence_summary_1),
-  "results/methylation_qc/comparison_1_cpg_prevalence.tsv"
-)
-
-write_tsv(
-  as_tibble(prevalence_summary_2),
-  "results/methylation_qc/comparison_2_cpg_prevalence.tsv"
-)
-
-# -------------------------------------------------------------------------
-# Joint CpG prevalence across groups
-# -------------------------------------------------------------------------
-
-prevalence_thresholds <- c(
-  0.25,
-  0.50,
-  0.75,
-  0.90
-)
-
-# -------------------------------------------------------------------------
-# Comparison 1
-# -------------------------------------------------------------------------
-
-joint_prevalence_1 <- lapply(
-  prevalence_thresholds,
-  function(threshold) {
-
-    # CpGs meeting the threshold within each group
-    eligible <- cpg_coverage_1[
-      proportion >= threshold,
-      .(
-        n_groups = uniqueN(comparison_1)
-      ),
-      by = .(
-        chr,
-        start
-      )
-    ]
-
-    # Retain CpGs meeting the threshold in every group
-    eligible[
-      n_groups == uniqueN(comp1_meta$comparison_1),
-      .(
-        threshold = threshold,
-        n_cpg = .N
-      )
-    ]
   }
-) |>
-  rbindlist()
 
-cat("\nComparison 1 joint CpG prevalence:\n")
-print(joint_prevalence_1)
+  dat <- rrbs[id %in% metadata$id, .(id, chr, start)]
+  dat[metadata, group := i.group, on = "id"]
+  prevalence <- dat[, .(n_samples = uniqueN(id)), by = .(chr, start, group)]
+  rm(dat)
+  prevalence <- merge(prevalence, group_sizes, by = "group")
+  prevalence[, proportion := n_samples / group_n]
 
-# -------------------------------------------------------------------------
-# Comparison 2
-# -------------------------------------------------------------------------
-
-joint_prevalence_2 <- lapply(
-  prevalence_thresholds,
-  function(threshold) {
-
-    # CpGs meeting the threshold within each group
-    eligible <- cpg_coverage_2[
-      proportion >= threshold,
-      .(
-        n_groups = uniqueN(comparison_2)
-      ),
-      by = .(
-        chr,
-        start
-      )
+  # Count CpGs meeting each threshold within individual groups.
+  per_group <- rbindlist(lapply(thresholds, function(cutoff) {
+    prevalence[
+      , .(threshold = cutoff, n_cpg = sum(proportion >= cutoff)), by = group
     ]
+  }))
+  per_group[, cohort := cohort_name]
+  prevalence_summaries[[cohort_name]] <- per_group
 
-    # Retain CpGs meeting the threshold in every group
-    eligible[
-      n_groups == uniqueN(comp2_meta$comparison_2),
-      .(
-        threshold = threshold,
-        n_cpg = .N
-      )
+  # Joint prevalence requires the threshold in EVERY group, matching script 04.
+  # Explicit nrow() preserves zero counts when no CpGs pass a threshold.
+  joint <- rbindlist(lapply(thresholds, function(cutoff) {
+    passing <- prevalence[
+      proportion >= cutoff,
+      .(n_groups = uniqueN(group)), by = .(chr, start)
     ]
-  }
-) |>
-  rbindlist()
+    eligible <- passing[n_groups == nrow(group_sizes), .(chr, start)]
+    if (cutoff == 0.50) {
+      setorder(eligible, chr, start)
+      fwrite(
+        eligible,
+        file.path(output_dir, paste0(cohort_name, "_eligible_cpgs_50pct.tsv")),
+        sep = "\t"
+      )
+    }
+    data.table(threshold = cutoff, n_cpg = nrow(eligible))
+  }))
+  joint[, cohort := cohort_name]
+  joint_summaries[[cohort_name]] <- joint
+  cat("\nJoint prevalence across all groups:\n")
+  print(joint)
 
-cat("\nComparison 2 joint CpG prevalence:\n")
-print(joint_prevalence_2)
+  required <- rbindlist(lapply(thresholds, function(cutoff) {
+    result <- copy(group_sizes)
+    result[, `:=`(threshold = cutoff, min_samples = ceiling(cutoff * group_n))]
+    result
+  }))
+  required[, cohort := cohort_name]
+  required_summaries[[cohort_name]] <- required
+  rm(prevalence)
+  gc()
+}
 
-# -------------------------------------------------------------------------
-# Save joint prevalence summaries
-# -------------------------------------------------------------------------
-
-write_tsv(
-  as_tibble(joint_prevalence_1),
-  "results/methylation_qc/comparison_1_joint_cpg_prevalence.tsv"
+fwrite(
+  rbindlist(coverage_summaries),
+  file.path(output_dir, "coverage_summary.tsv"), sep = "\t"
 )
-
-write_tsv(
-  as_tibble(joint_prevalence_2),
-  "results/methylation_qc/comparison_2_joint_cpg_prevalence.tsv"
+fwrite(
+  rbindlist(prevalence_summaries),
+  file.path(output_dir, "cpg_prevalence_by_group.tsv"), sep = "\t"
 )
-
-# -------------------------------------------------------------------------
-# Samples required at each prevalence threshold
-# -------------------------------------------------------------------------
-
-required_samples_1 <- expand.grid(
-  comparison_1 = unique(comp1_meta$comparison_1),
-  threshold = prevalence_thresholds
+fwrite(
+  rbindlist(joint_summaries),
+  file.path(output_dir, "joint_cpg_prevalence.tsv"), sep = "\t"
 )
-
-group_n_1 <- table(comp1_meta$comparison_1)
-
-required_samples_1$group_n <- as.integer(
-  group_n_1[required_samples_1$comparison_1]
+fwrite(
+  rbindlist(required_summaries),
+  file.path(output_dir, "required_samples.tsv"), sep = "\t"
 )
-
-required_samples_1$min_samples <- ceiling(
-  required_samples_1$threshold *
-    required_samples_1$group_n
-)
-
-cat("\nComparison 1 samples required:\n")
-print(required_samples_1)
-
-
-required_samples_2 <- expand.grid(
-  comparison_2 = unique(comp2_meta$comparison_2),
-  threshold = prevalence_thresholds
-)
-
-group_n_2 <- table(comp2_meta$comparison_2)
-
-required_samples_2$group_n <- as.integer(
-  group_n_2[required_samples_2$comparison_2]
-)
-
-required_samples_2$min_samples <- ceiling(
-  required_samples_2$threshold *
-    required_samples_2$group_n
-)
-
-cat("\nComparison 2 samples required:\n")
-print(required_samples_2)
+capture.output(sessionInfo(), file = file.path(output_dir, "sessionInfo.txt"))
+cat("\nCharacterization complete for all three categorical cohorts.\n")
