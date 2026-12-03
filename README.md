@@ -37,7 +37,6 @@ Copy the data from Google Cloud Storage:
 
 ```bash
 gcloud storage cp \
-    --recursive \
     gs://weiskittel-projects1/radnecrosis/klughammer_data/* \
     data/klughammer/
 ```
