@@ -1,7 +1,8 @@
 library(data.table)
 library(GenomicRanges)
 
-# Run after script 18 from radnec_sig. No live per-locus API calls.
+# Run after script 18 from radnec_sig. Gene annotation and directional concordance
+# are self-contained in this file; script 20 is not required. No models refitted.
 # Usage: Rscript scripts/19.annotate_cfdna_loci.R
 # Downloads and caches the fixed GENCODE v47 reference-chromosome annotation.
 # Optional argument supplies an existing copy of that exact GTF instead.
@@ -154,4 +155,341 @@ writeLines(c('Positional gene annotation only; none of these relationships estab
   file.path(root,'annotation_settings.txt'))
 capture.output(sessionInfo(),file=file.path(root,'annotation_sessionInfo.txt'))
 print(annotated[,.(n_features=.N),by=.(dataset,annotation_status)])
-cat('\nAnnotation complete: ',root,'\nNo files deleted.\n',sep='')
+cat('\nGene annotation complete; assessing tissue-cfDNA directions.\n')
+
+
+# -------------------------------------------------------------------------
+# Tissue-cfDNA directional concordance (same validated logic as standalone 20)
+# -------------------------------------------------------------------------
+concordance <- local({
+root <- 'results/cfdna_report'
+out <- file.path(root, 'concordance')
+input_files <- character()
+read_input <- function(path) {
+  if (!file.exists(path)) stop('Missing input: ', path)
+  input_files <<- unique(c(input_files, path))
+  fread(path, na.strings = c('NA', ''))
+}
+need <- function(d, cols, path) {
+  missing <- setdiff(cols, names(d))
+  if (length(missing)) stop('Missing columns in ', path, ': ', paste(missing, collapse = ', '))
+}
+
+# Explicit definitions verified against scripts 04, 05, 07, 14, 15 and 18.
+# Different aliases in the CpG and regional exports refer to the same definitions.
+definitions <- data.table(
+  canonical_analysis = c(
+    'rn_diagnosis', 'rn_vs_neither', 'rn_vs_pseudopalisading',
+    'pseudopalisading_vs_neither', 'high_necrosis_rn_vs_neither',
+    'high_necrosis_rn_vs_pseudopalisading',
+    'high_necrosis_pseudopalisading_vs_neither',
+    'continuous_rn', 'continuous_pseudopalisading', 'continuous_combined'
+  ),
+  regional_analysis = c(
+    'radnec_diagnosis_vs_recurrent', 'radnec_vs_neither',
+    'radnec_vs_pseudopalisading', 'pseudopalisading_vs_neither',
+    'high_necrosis_radnec_vs_neither',
+    'high_necrosis_radnec_vs_pseudopalisading',
+    'high_necrosis_pseudopalisading_vs_neither',
+    'rn_exclusive_with_zeros', 'pseudopalisading_exclusive_with_zeros',
+    'combined_measured_necrosis'
+  ),
+  tissue_model_type = c(rep('categorical', 7), rep('continuous', 3)),
+  tissue_positive_direction = c(
+    'Higher in RN diagnosis than recurrent tumor without annotated RN',
+    'Higher in exclusive RN than neither',
+    'Higher in exclusive RN than exclusive pseudopalisading necrosis',
+    'Higher in exclusive pseudopalisading necrosis than neither',
+    'Higher in exclusive RN >=5% than neither (no cutoff on neither)',
+    'Higher in exclusive RN >=5% than exclusive pseudopalisading >=5%',
+    'Higher in exclusive pseudopalisading >=5% than neither (no cutoff on neither)',
+    'Increasing with measured necrosis in exclusive RN plus all measured zeros',
+    'Increasing with measured necrosis in exclusive pseudopalisading plus all measured zeros',
+    'Increasing with measured necrosis in all specimens with measured necrosis'
+  )
+)
+
+result_file <- file.path(root, 'all_tested_results.tsv')
+r <- read_input(result_file)
+need(r, c('dataset', 'feature_id', 'analysis_id', 'compartment', 'comparison',
+          'group_1', 'group_2', 'effect_beta', 'pvalue', 'targeted_fdr',
+          'valid_test', 'nominal_positive', 'fdr_positive'), result_file)
+stopifnot(nrow(r) > 0L, !anyNA(r$feature_id), !anyNA(r$dataset),
+          !anyDuplicated(r, by = c('dataset', 'feature_id', 'analysis_id')),
+          is.logical(r$valid_test), is.logical(r$nominal_positive),
+          is.logical(r$fdr_positive), !anyNA(r$valid_test),
+          !anyNA(r$nominal_positive), !anyNA(r$fdr_positive))
+stopifnot(identical(r$valid_test, is.finite(r$pvalue) & r$pvalue >= 0 & r$pvalue <= 1),
+          identical(r$nominal_positive, r$valid_test & r$pvalue < 0.05),
+          identical(r$fdr_positive, r$valid_test & is.finite(r$targeted_fdr) & r$targeted_fdr < 0.05))
+expected_groups <- data.table(
+  comparison = c('rn_vs_recurrent', 'rn_vs_primary', 'recurrent_vs_primary'),
+  expected_group_1 = c('Radionecrosis', 'Radionecrosis', 'Recurrent GBM'),
+  expected_group_2 = c('Recurrent GBM', 'Primary GBM', 'Primary GBM')
+)
+g <- match(r$comparison, expected_groups$comparison)
+stopifnot(!anyNA(g), !anyNA(r$group_1), !anyNA(r$group_2),
+          all(r$group_1 == expected_groups$expected_group_1[g]),
+          all(r$group_2 == expected_groups$expected_group_2[g]),
+          all(r$compartment %in% c('CSF', 'Plasma')))
+
+bases <- c(
+  single_cpg = 'results/cfdna_validation',
+  tiles_5kb = 'results/regional_cfdna/tissue_fdr05/tiles_5kb',
+  promoters = 'results/regional_cfdna/tissue_fdr05/promoters'
+)
+stopifnot(setequal(unique(r$dataset), names(bases)))
+# Guard against silently joining an old report to newly regenerated memberships.
+manifest <- read_input(file.path(root, 'report_input_manifest.tsv'))
+need(manifest, c('path', 'md5'), 'report_input_manifest.tsv')
+memberships <- list()
+for (dataset_name in names(bases)) {
+  path <- file.path(bases[[dataset_name]], 'tissue_candidate_membership.tsv')
+  m <- read_input(path)
+  j <- match(path, manifest$path)
+  if (is.na(j) || is.na(manifest$md5[j]) ||
+      unname(tools::md5sum(path)) != manifest$md5[j]) {
+    stop('Membership changed since script 18 ran. Rerun 18 and 19 first: ', path)
+  }
+  if (dataset_name == 'single_cpg') {
+    need(m, c('source_chr', 'source_pos', 'discovery_analysis',
+              'tissue_methylation_difference', 'tissue_continuous_statistic',
+              'tissue_direction', 'tissue_pvalue', 'tissue_fdr'), path)
+    m[, feature_id := paste('single_cpg', source_chr, source_pos, sep = ':')]
+    setnames(m, 'discovery_analysis', 'tissue_analysis')
+    idx <- match(m$tissue_analysis, definitions$canonical_analysis)
+    if (anyNA(idx)) stop('Unknown CpG tissue analysis: ', paste(unique(m$tissue_analysis[is.na(idx)]), collapse = ', '))
+    continuous <- definitions$tissue_model_type[idx] == 'continuous'
+    # A signed DSS Wald statistic supplies a direction, NOT a raw effect size.
+    effect <- m$tissue_methylation_difference
+    statistic <- m$tissue_continuous_statistic
+    direction <- sign(ifelse(continuous, statistic, effect))
+    if (any(!is.finite(direction)) || anyNA(m$tissue_direction) ||
+        any(direction != m$tissue_direction)) {
+      stop('Missing or inconsistent tissue directions: ', path)
+    }
+    measure <- ifelse(continuous, 'Signed DSS Wald statistic (not effect size)',
+                      'Methylation fraction difference: group 1 minus group 2')
+  } else {
+    need(m, c('regionID', 'tissue_analysis', 'tissue_effect_beta',
+              'tissue_pvalue', 'tissue_fdr'), path)
+    m[, feature_id := paste(dataset_name, regionID, sep = ':')]
+    idx <- match(m$tissue_analysis, definitions$regional_analysis)
+    if (anyNA(idx)) stop('Unknown regional tissue analysis: ', paste(unique(m$tissue_analysis[is.na(idx)]), collapse = ', '))
+    continuous <- definitions$tissue_model_type[idx] == 'continuous'
+    effect <- m$tissue_effect_beta
+    statistic <- rep(NA_real_, nrow(m))
+    direction <- sign(effect)
+    measure <- ifelse(continuous,
+      'Methylation fraction slope per 10-percentage-point increase in necrosis',
+      'Methylation fraction difference: group 1 minus group 2')
+  }
+  stopifnot(!anyDuplicated(m, by = c('feature_id', 'tissue_analysis')),
+            !anyNA(m$feature_id), all(is.finite(direction)),
+            all(is.finite(m$tissue_pvalue) & m$tissue_pvalue >= 0 & m$tissue_pvalue < 0.05),
+            all(is.finite(m$tissue_fdr) & m$tissue_fdr >= 0 & m$tissue_fdr < 0.05))
+  memberships[[dataset_name]] <- data.table(
+    dataset = dataset_name, feature_id = m$feature_id,
+    tissue_analysis = m$tissue_analysis,
+    canonical_analysis = definitions$canonical_analysis[idx],
+    tissue_model_type = definitions$tissue_model_type[idx],
+    tissue_positive_direction = definitions$tissue_positive_direction[idx],
+    tissue_effect_measure = measure, tissue_effect_beta = effect,
+    tissue_wald_statistic = statistic, tissue_sign = direction,
+    tissue_pvalue = m$tissue_pvalue, tissue_fdr = m$tissue_fdr
+  )
+}
+m <- rbindlist(memberships)
+# All candidates, not only cfDNA positives, form the denominator.
+counts <- m[, .(n_memberships = .N), by = .(dataset, feature_id)]
+audit <- merge(unique(r[, .(dataset, feature_id)]), counts,
+               by = c('dataset', 'feature_id'), all.x = TRUE)
+stopifnot(!anyNA(audit$n_memberships))
+expected_n <- sum(counts$n_memberships[match(
+  paste(r$dataset, r$feature_id), paste(counts$dataset, counts$feature_id))])
+d <- merge(r, m, by = c('dataset', 'feature_id'), all.x = TRUE,
+           allow.cartesian = TRUE, sort = FALSE)
+stopifnot(nrow(d) == expected_n,
+          !anyDuplicated(d, by = c('dataset', 'feature_id', 'analysis_id', 'tissue_analysis')))
+setnames(d, c('effect_beta', 'pvalue', 'targeted_fdr'),
+            c('cfdna_effect_beta', 'cfdna_pvalue', 'cfdna_targeted_fdr'))
+d[, `:=`(cfdna_sign = sign(cfdna_effect_beta),
+          cfdna_effect_percentage_points = 100 * cfdna_effect_beta,
+          tissue_effect_percentage_points = 100 * tissue_effect_beta)]
+# These are interpretive categories, not statistical tests or identical cohorts.
+d[, comparison_scope := 'different_endpoint_no_direct_replication']
+d[canonical_analysis == 'rn_diagnosis' & comparison == 'rn_vs_recurrent',
+  comparison_scope := 'matched_clinical_contrast']
+d[comparison %in% c('rn_vs_recurrent', 'rn_vs_primary') &
+    canonical_analysis %in% c('rn_diagnosis', 'rn_vs_neither',
+      'rn_vs_pseudopalisading', 'high_necrosis_rn_vs_neither',
+      'high_necrosis_rn_vs_pseudopalisading', 'continuous_rn') &
+    comparison_scope != 'matched_clinical_contrast',
+  comparison_scope := 'rn_related_cross_contrast_exploratory']
+
+# Raw sign agreement is recorded for EVERY membership, including unlike endpoints.
+# Only matched clinical contrasts receive the label concordant/discordant.
+d[, raw_sign_agreement := fcase(
+  !valid_test | !is.finite(cfdna_effect_beta) | !is.finite(tissue_sign), 'unavailable',
+  tissue_sign == 0 | cfdna_sign == 0, 'zero_effect',
+  tissue_sign == cfdna_sign, 'same_sign', default = 'opposite_sign'
+)]
+d[, concordance_status := 'not_directly_comparable']
+d[comparison_scope == 'matched_clinical_contrast',
+  concordance_status := fcase(
+    raw_sign_agreement == 'same_sign', 'concordant',
+    raw_sign_agreement == 'opposite_sign', 'discordant',
+    raw_sign_agreement == 'zero_effect', 'zero_effect', default = 'unavailable'
+  )]
+
+# Preserve existing positional gene annotations without multiplying rows.
+annotation_file <- file.path(root, 'genes_by_positive_locus.tsv')
+annotation_used <- file.exists(annotation_file)
+if (annotation_used) {
+  a <- read_input(annotation_file)
+  need(a, 'feature_id', annotation_file)
+  stopifnot(!anyDuplicated(a$feature_id))
+  cols <- unique(c('feature_id', grep(
+    '^gene_span_overlap$|^gene_boundary_promoter_overlap$|^nearest_|^annotation_',
+    names(a), value = TRUE)))
+  cols <- setdiff(cols, intersect(setdiff(cols, 'feature_id'), names(d)))
+  before <- nrow(d)
+  d <- merge(d, a[, ..cols], by = 'feature_id', all.x = TRUE, sort = FALSE)
+  stopifnot(nrow(d) == before)
+}
+setorder(d, dataset, compartment, comparison, tissue_analysis, cfdna_pvalue, feature_id)
+summary_tables <- list()
+for (subset_name in c('all_valid_tests', 'nominal_p05', 'targeted_fdr05')) {
+  z <- switch(subset_name,
+    all_valid_tests = d[valid_test == TRUE],
+    nominal_p05 = d[nominal_positive == TRUE],
+    targeted_fdr05 = d[fdr_positive == TRUE])
+  s <- z[, .(
+    n_membership_findings = .N, n_unique_features = uniqueN(feature_id),
+    n_same_sign = sum(raw_sign_agreement == 'same_sign'),
+    n_opposite_sign = sum(raw_sign_agreement == 'opposite_sign'),
+    n_zero_effect = sum(raw_sign_agreement == 'zero_effect'),
+    n_unavailable = sum(raw_sign_agreement == 'unavailable')
+  ), by = .(dataset, compartment, comparison, tissue_analysis,
+            canonical_analysis, comparison_scope)]
+  s[, `:=`(cfdna_subset = subset_name,
+    n_direction_evaluable = n_same_sign + n_opposite_sign)]
+  s[, same_sign_fraction := ifelse(n_direction_evaluable > 0,
+                                   n_same_sign / n_direction_evaluable, NA_real_)]
+  s[, direct_concordance_fraction := ifelse(
+    comparison_scope == 'matched_clinical_contrast', same_sign_fraction, NA_real_)]
+  summary_tables[[subset_name]] <- s
+}
+summary <- rbindlist(summary_tables)
+# One row per cfDNA finding; never label a finding concordant just because ANY
+# one of several biologically different memberships happens to match.
+findings <- d[, .(
+  n_tissue_memberships = .N,
+  n_same_sign_memberships = sum(raw_sign_agreement == 'same_sign'),
+  n_opposite_sign_memberships = sum(raw_sign_agreement == 'opposite_sign'),
+  mixed_tissue_signs = uniqueN(tissue_sign[tissue_sign != 0]) > 1L,
+  matched_contrast_status = if (any(comparison_scope == 'matched_clinical_contrast')) {
+    concordance_status[comparison_scope == 'matched_clinical_contrast'][1L]
+  } else 'no_matched_tissue_membership'
+), by = .(dataset, feature_id, analysis_id, compartment, comparison,
+          nominal_positive, fdr_positive)]
+stopifnot(nrow(findings) == nrow(r))
+
+# Write only after all inputs and joins pass validation.
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+write_table <- function(x, name) fwrite(x, file.path(out, name), sep = '\t', na = 'NA')
+write_table(d, 'all_tested_concordance.tsv')
+write_table(d[nominal_positive == TRUE], 'nominal_positive_concordance.tsv')
+write_table(d[fdr_positive == TRUE], 'fdr_positive_concordance.tsv')
+write_table(d[nominal_positive == TRUE & concordance_status == 'concordant'],
+            'matched_concordant_nominal.tsv')
+write_table(d[fdr_positive == TRUE & concordance_status == 'concordant'],
+            'matched_concordant_fdr.tsv')
+write_table(summary, 'concordance_summary.tsv')
+write_table(findings, 'finding_level_summary.tsv')
+write_table(definitions, 'tissue_direction_definitions.tsv')
+write_table(unique(d[, .(canonical_analysis, comparison, comparison_scope)]),
+            'comparison_scope.tsv')
+write_table(data.table(path = input_files, md5 = unname(tools::md5sum(input_files))),
+            'input_manifest.tsv')
+writeLines(c(
+  'Directional assessment only; no statistical models refitted or P values changed.',
+  'All tested tissue-selected features included; positive-only membership export is NOT used.',
+  'Each significant tissue discovery membership is assessed separately.',
+  'matched_clinical_contrast: tissue RN diagnosis vs recurrent tumor, cfDNA RN vs recurrent GBM.',
+  'Matched clinical labels do not imply identical inclusion criteria, tissue composition or assay.',
+  'Concordant/discordant labels are reserved for this matched clinical contrast.',
+  'Other raw sign matches are descriptive, NOT direct replication.',
+  'RN pathology/burden vs cfDNA diagnosis is an exploratory comparison of different endpoints.',
+  'Neither tissue controls are not equivalent to Primary GBM controls.',
+  'No predicted sign is assigned to pseudopalisading/overall burden versus cfDNA diagnostic groups.',
+  'DSS continuous tissue sign comes from the signed Wald statistic; magnitude is NOT an effect size.',
+  'Regional continuous effect sizes are per 10-percentage-point increase in necrosis.',
+  'Regional tissue and cfDNA may sample different CpGs; tiles also differ in repeat masking.',
+  'Original nominal and targeted FDR thresholds are preserved; no post-filter BH recalculation.',
+  'No binomial concordance tests: correlated/overlapping loci and repeated memberships are not independent.',
+  'Same-sign fractions are descriptive and do not establish validation or clinical performance.',
+  'Summary groups with no findings are omitted, not evidence of missing inputs.',
+  paste('Existing gene annotation joined:', annotation_used),
+  'Gene assignments are positional, not evidence that a locus regulates a gene.',
+  capture.output(print(summary[comparison_scope == 'matched_clinical_contrast']))
+), file.path(out, 'report.txt'))
+capture.output(sessionInfo(), file = file.path(out, 'sessionInfo.txt'))
+cat('\nMatched clinical contrast (RN diagnosis vs recurrent tumor):\n')
+print(summary[comparison_scope == 'matched_clinical_contrast'])
+cat('\nAll nominal-positive findings by scope and raw sign:\n')
+print(d[nominal_positive == TRUE, .N,
+        by = .(dataset, comparison_scope, raw_sign_agreement)])
+cat('\nConcordance calculated.\n')
+list(detail=d, findings=findings, summary=summary)
+
+})
+
+# Main annotated tables retain one row per feature x cfDNA comparison.
+# Detailed one-to-many tissue memberships are written separately.
+summary_cols <- c('dataset','feature_id','analysis_id','n_tissue_memberships',
+  'n_same_sign_memberships','n_opposite_sign_memberships','mixed_tissue_signs',
+  'matched_contrast_status')
+for (name in c('nominal_positive','fdr_positive')) {
+  path <- file.path(root,paste0(name,'_annotated.tsv'))
+  tab <- fread(path)
+  before <- nrow(tab)
+  tab <- merge(tab,concordance$findings[,..summary_cols],
+    by=c('dataset','feature_id','analysis_id'),all.x=TRUE,sort=FALSE)
+  stopifnot(nrow(tab)==before,!anyNA(tab$n_tissue_memberships),
+    !anyDuplicated(tab,by=c('dataset','feature_id','analysis_id')))
+  fwrite(tab,path,sep='\t',na='NA')
+}
+# These detailed tables contain genes, cfDNA statistics, tissue effects, contrast
+# definitions and concordance in one place. Multiple membership rows are explicit.
+for (name in c('nominal_positive','fdr_positive')) {
+  detailed <- concordance$detail[get(name)==TRUE]
+  fwrite(detailed,file.path(root,paste0(name,'_annotated_concordance.tsv')),
+    sep='\t',na='NA')
+}
+fwrite(concordance$summary,file.path(root,'concordance_summary.tsv'),sep='\t',na='NA')
+# Include the original test counts and the new concordance assessment in one
+# readable report. Input manifest in concordance/ also covers full memberships.
+positive_counts <- fread(file.path(root,'positive_counts.tsv'))
+feature_counts <- fread(file.path(root,'unique_feature_counts.tsv'))
+writeLines(c(
+  'COMBINED GENE ANNOTATION AND TISSUE-cfDNA DIRECTIONAL REPORT',
+  paste('Annotation:',release),paste('Reference MD5:',checksum),
+  'No models refitted; nominal and targeted FDR values are unchanged.',
+  '', 'POSITIVE COUNTS (feature-comparison findings)',
+  capture.output(print(positive_counts)),
+  '', 'UNIQUE FEATURES BY REPRESENTATION',
+  capture.output(print(feature_counts)),
+  '', 'CONCORDANCE SUMMARY BY TISSUE MEMBERSHIP',
+  capture.output(print(concordance$summary)),
+  '', 'INTERPRETATION',
+  'Only RN diagnosis vs recurrent tumor paired with cfDNA RN vs recurrent GBM is labeled concordant/discordant.',
+  'Other same-sign observations compare different endpoints and are not direct replication.',
+  'Mixed-sign tissue memberships are retained, not collapsed into an any-match concordance claim.',
+  'Single-CpG continuous tissue Wald statistics provide signs, not methylation effect sizes.',
+  'Gene annotations are positional associations, not demonstrated regulation.',
+  'Main *_annotated.tsv tables retain one row per cfDNA finding.',
+  '*_annotated_concordance.tsv tables expand each finding over significant tissue memberships.'
+),file.path(root,'annotation_concordance_report.txt'))
+cat('\nIntegrated annotation and concordance complete: ',root,
+    '\nMain annotated tables now include concordance summaries.\n',sep='')
