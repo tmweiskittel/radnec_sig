@@ -32,7 +32,10 @@ def normalize_object(record, prefix):
     resource = record.get('resource', {})
     if not isinstance(resource, dict):
         resource = {}
-    meta = {**resource, **record}
+    metadata = record.get('metadata', {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    meta = {**resource, **metadata, **record}
     url = meta.get('url') or meta.get('storage_url') or ''
     if isinstance(url, dict):
         url = url.get('url', '')
@@ -43,6 +46,16 @@ def normalize_object(record, prefix):
         bucket = meta.get('bucket') or prefix[5:].split('/')[0]
         url = 'gs://' + str(bucket) + '/' + name.lstrip('/')
     if not isinstance(url, str) or not url.startswith(prefix):
+        return None
+    # Prefer the object name, which does not contain the URL generation suffix.
+    if isinstance(name, str) and name and not name.startswith('gs://'):
+        bucket = meta.get('bucket') or prefix[5:].split('/')[0]
+        url = 'gs://' + str(bucket) + '/' + name.lstrip('/')
+    else:
+        head, sep, tail = url.rpartition('#')
+        if sep and tail.isdigit():
+            url = head
+    if not url.startswith(prefix):
         return None
     size = meta.get('size', meta.get('content_length'))
     if size is None:
@@ -61,6 +74,7 @@ def main():
     parser.add_argument('--local', default='results')
     parser.add_argument('--bucket', default='gs://weiskittel-projects1/radnecrosis/klughammer_data/results/')
     parser.add_argument('--output', default='audit/storage_inventory')
+    parser.add_argument('--resume', help='Existing inventory folder; reuse saved VM checksums and bucket JSON')
     args = parser.parse_args()
     local = Path(args.local).resolve()
     if not local.is_dir():
@@ -71,44 +85,58 @@ def main():
     out_root = Path(args.output).resolve()
     if out_root == local or local in out_root.parents:
         parser.error('Inventory output must be outside the results directory')
-    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
-    out = out_root / stamp
-    out.mkdir(parents=True, exist_ok=False)
-    errors = []
-    local_rows = []
-    for path in sorted(local.rglob('*')):
-        if path.is_symlink():
-            errors.append({'path': str(path), 'issue': 'Symlink skipped; target not inventoried'})
-            continue
-        if not path.is_file():
-            continue
+    if args.resume:
+        out = Path(args.resume).resolve()
+        if not out.is_dir():
+            parser.error('Resume directory does not exist: ' + str(out))
+        if out == local or local in out.parents:
+            parser.error('Resume directory must be outside results')
+        with (out / 'vm_files.tsv').open(newline='', encoding='utf-8') as handle:
+            local_rows = list(csv.DictReader(handle, delimiter='\t'))
+        for row in local_rows:
+            row['size_bytes'] = int(row['size_bytes'])
+        records = json.loads((out / 'bucket_listing_raw.json').read_text(encoding='utf-8'))
+        errors = []
+        print('Reusing saved VM inventory and bucket listing:', out, flush=True)
+    else:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
+        out = out_root / stamp
+        out.mkdir(parents=True, exist_ok=False)
+        errors = []
+        local_rows = []
+        for path in sorted(local.rglob('*')):
+            if path.is_symlink():
+                errors.append({'path': str(path), 'issue': 'Symlink skipped; target not inventoried'})
+                continue
+            if not path.is_file():
+                continue
+            try:
+                before = path.stat()
+                checksum = md5_file(path)
+                after = path.stat()
+                if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+                    raise RuntimeError('File changed during hashing; rerun after analyses finish')
+                local_rows.append({
+                    'relative_path': path.relative_to(local).as_posix(), 'local_path': str(path),
+                    'size_bytes': after.st_size,
+                    'updated_utc': dt.datetime.fromtimestamp(after.st_mtime, dt.timezone.utc).isoformat(),
+                    'md5_base64': checksum,
+                })
+            except (OSError, RuntimeError) as exc:
+                errors.append({'path': str(path), 'issue': str(exc)})
+        write_tsv(out / 'vm_files.tsv', local_rows,
+                  ['relative_path', 'local_path', 'size_bytes', 'updated_utc', 'md5_base64'])
+        command = ['gcloud', 'storage', 'ls', '--json', prefix + '**']
+        print('Listing current bucket objects (no downloads or changes):', prefix, flush=True)
         try:
-            before = path.stat()
-            checksum = md5_file(path)
-            after = path.stat()
-            if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-                raise RuntimeError('File changed during hashing; rerun after analyses finish')
-            local_rows.append({
-                'relative_path': path.relative_to(local).as_posix(), 'local_path': str(path),
-                'size_bytes': after.st_size,
-                'updated_utc': dt.datetime.fromtimestamp(after.st_mtime, dt.timezone.utc).isoformat(),
-                'md5_base64': checksum,
-            })
-        except (OSError, RuntimeError) as exc:
-            errors.append({'path': str(path), 'issue': str(exc)})
-    write_tsv(out / 'vm_files.tsv', local_rows,
-              ['relative_path', 'local_path', 'size_bytes', 'updated_utc', 'md5_base64'])
-    command = ['gcloud', 'storage', 'ls', '--json', prefix + '**']
-    print('Listing current bucket objects (no downloads or changes):', prefix, flush=True)
-    try:
-        run = subprocess.run(command, capture_output=True, text=True, check=False)
-    except FileNotFoundError as exc:
-        raise SystemExit('gcloud not found. Local inventory saved in ' + str(out)) from exc
-    (out / 'bucket_listing_stderr.txt').write_text(run.stderr, encoding='utf-8')
-    (out / 'bucket_listing_raw.json').write_text(run.stdout, encoding='utf-8')
-    if run.returncode:
-        raise SystemExit('Bucket listing failed; local inventory retained. See ' + str(out))
-    records = json.loads(run.stdout)
+            run = subprocess.run(command, capture_output=True, text=True, check=False)
+        except FileNotFoundError as exc:
+            raise SystemExit('gcloud not found. Local inventory saved in ' + str(out)) from exc
+        (out / 'bucket_listing_stderr.txt').write_text(run.stderr, encoding='utf-8')
+        (out / 'bucket_listing_raw.json').write_text(run.stdout, encoding='utf-8')
+        if run.returncode:
+            raise SystemExit('Bucket listing failed; local inventory retained. See ' + str(out))
+        records = json.loads(run.stdout)
     if not isinstance(records, list):
         raise SystemExit('Unexpected bucket JSON structure; inspect bucket_listing_raw.json')
     cloud = []
