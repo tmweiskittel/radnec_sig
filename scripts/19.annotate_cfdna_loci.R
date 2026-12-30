@@ -1,11 +1,14 @@
 library(data.table)
 library(GenomicRanges)
 
-# Run after script 18, from radnec_sig. No models or P values are changed.
+# Run after scripts 18 and 20, from radnec_sig. No models or P values are changed.
+# Script 20 supplies the FULL coverage-eligible cfDNA universe, not a tissue-targeted denominator.
 # Usage: Rscript scripts/19.annotate_cfdna_loci.R [gencode.v47.annotation.gtf.gz]
 args <- commandArgs(trailingOnly=TRUE)
 if(length(args)>1L) stop('Usage: Rscript scripts/19.annotate_cfdna_loci.R [gencode.v47.annotation.gtf.gz]')
 root <- 'results/cfdna_report'
+if(!file.exists(file.path(root,'independent_availability','COMPLETE')))
+  stop('Run scripts/20.count_independent_cfdna_features.R reference.fa first; a targeted extract cannot supply the independent cfDNA denominator.')
 release <- 'GENCODE_v47_GRCh38.p14'
 url <- 'https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_47/gencode.v47.annotation.gtf.gz'
 gtf <- if(length(args)) args[1] else 'resources/annotation/gencode.v47.annotation.gtf.gz'
@@ -273,6 +276,63 @@ concordance <- local({
     fraction_tissue_signature_testable=n_valid_cfdna_tests/n_tissue_signature_features)]
   stopifnot(all(availability$n_valid_cfdna_tests<=availability$n_tissue_signature_features),
     !anyDuplicated(availability,by=keys))
+  # Two independently defined sets: A = exported significant tissue signature;
+  # B = ALL coverage-eligible cfDNA features in this representation/contrast.
+  # B is not restricted to tissue-significant features and is not an FDR set.
+  universe_dir <- file.path(root,'independent_availability')
+  output_manifest <- read_input(file.path(universe_dir,'output_manifest.tsv'))
+  need(output_manifest,c('path','md5'),'independent output manifest')
+  if(any(!file.exists(output_manifest$path)) || anyNA(output_manifest$md5) ||
+     any(unname(tools::md5sum(output_manifest$path))!=output_manifest$md5))
+    stop('Independent availability outputs changed; rerun script 20')
+  source_manifest <- read_input(file.path(universe_dir,'small_input_manifest.tsv'))
+  if(any(!file.exists(source_manifest$path)) || anyNA(source_manifest$md5) ||
+     any(unname(tools::md5sum(source_manifest$path))!=source_manifest$md5))
+    stop('Independent availability small inputs changed; rerun script 20')
+  large_inputs <- read_input(file.path(universe_dir,'large_input_inventory.tsv'))
+  info <- file.info(large_inputs$path)
+  if(anyNA(info$size) || any(info$size!=large_inputs$size_bytes) ||
+     any(abs(as.numeric(info$mtime)-large_inputs$mtime_numeric)>.001))
+    stop('Full cfDNA databases/reference changed or became unavailable; rerun script 20')
+  universe <- read_input(file.path(universe_dir,'cfdna_universe_counts.tsv'))
+  eligible <- read_input(file.path(universe_dir,'tissue_feature_coverage_eligibility.tsv'))
+  extra_counts <- intersect(c('n_observed_group_1','n_observed_group_2'),names(eligible))
+  if(length(extra_counts)) setnames(eligible,extra_counts,paste0('universe_',extra_counts))
+  set_keys <- c('dataset','compartment','comparison')
+  feature_keys <- c('dataset','feature_id','compartment','comparison')
+  need(universe,c(set_keys,'n_cfdna_coverage_eligible_features','n_cfdna_features_observed_any','universe_scope'),'universe counts')
+  need(eligible,c(feature_keys,'cfdna_coverage_eligible'),'tissue coverage eligibility')
+  stopifnot(!anyDuplicated(universe,by=set_keys),!anyDuplicated(eligible,by=feature_keys),
+    is.logical(eligible$cfdna_coverage_eligible),!anyNA(eligible$cfdna_coverage_eligible),
+    all(universe$n_cfdna_coverage_eligible_features>=0),
+    all(universe$n_cfdna_features_observed_any>=universe$n_cfdna_coverage_eligible_features))
+  membership_coverage <- merge(m[,.(dataset,feature_id,tissue_analysis,canonical_analysis)],
+    eligible,by=c('dataset','feature_id'),all.x=TRUE,allow.cartesian=TRUE)
+  stopifnot(!anyNA(membership_coverage$cfdna_coverage_eligible),
+    nrow(membership_coverage)==nrow(m)*6L,
+    !anyDuplicated(membership_coverage,by=c(feature_keys,'tissue_analysis')))
+  # Verify valid targeted tests belong to the independently eligible set.
+  checked <- merge(unique(d[valid_test==TRUE,..feature_keys]),eligible,by=feature_keys,all.x=TRUE)
+  stopifnot(!anyNA(checked$cfdna_coverage_eligible),all(checked$cfdna_coverage_eligible))
+  overlap <- membership_coverage[,.(n_overlap_coverage_eligible=uniqueN(feature_id[cfdna_coverage_eligible])),
+    by=.(dataset,compartment,comparison,tissue_analysis,canonical_analysis)]
+  before <- nrow(availability)
+  availability <- merge(availability,universe,by=set_keys,all.x=TRUE,sort=FALSE)
+  availability <- merge(availability,overlap,by=c(set_keys,'tissue_analysis','canonical_analysis'),all.x=TRUE,sort=FALSE)
+  stopifnot(nrow(availability)==before,!anyNA(availability$n_cfdna_coverage_eligible_features),
+    !anyNA(availability$n_overlap_coverage_eligible),
+    all(availability$n_valid_cfdna_tests<=availability$n_overlap_coverage_eligible),
+    all(availability$n_overlap_coverage_eligible<=availability$n_tissue_signature_features),
+    all(availability$n_overlap_coverage_eligible<=availability$n_cfdna_coverage_eligible_features))
+  availability[,`:=`(
+    n_tissue_only_coverage=n_tissue_signature_features-n_overlap_coverage_eligible,
+    n_cfdna_only_coverage=n_cfdna_coverage_eligible_features-n_overlap_coverage_eligible,
+    n_union_tissue_cfdna_coverage=n_tissue_signature_features+n_cfdna_coverage_eligible_features-n_overlap_coverage_eligible,
+    fraction_tissue_signature_coverage_eligible=n_overlap_coverage_eligible/n_tissue_signature_features)]
+  # Join independent universe flags onto detail for transparent auditability.
+  before <- nrow(d)
+  d <- merge(d,eligible,by=feature_keys,all.x=TRUE,sort=FALSE)
+  stopifnot(nrow(d)==before,!anyNA(d$cfdna_coverage_eligible))
   summary_tables <- list()
   count_cols <- c('n_membership_findings','n_unique_features','n_same_sign','n_opposite_sign','n_zero_effect','n_unavailable')
   for(subset_name in c('all_valid_tests','nominal_p05','targeted_fdr05')) {
@@ -309,6 +369,7 @@ concordance <- local({
   write_table(d[fdr_positive==TRUE & concordance_status=='concordant'],'matched_concordant_fdr.tsv')
   write_table(summary,'concordance_summary.tsv')
   write_table(availability,'tissue_signature_availability.tsv')
+  write_table(availability,'tissue_cfdna_set_overlap.tsv')
   write_table(findings,'finding_level_summary.tsv')
   write_table(definitions,'tissue_direction_definitions.tsv')
   write_table(unique(availability[,.(canonical_analysis,comparison,comparison_scope)]),'comparison_scope.tsv')
@@ -317,6 +378,11 @@ concordance <- local({
     'Tissue denominator: distinct features in each full exported tissue_candidate_membership.tsv analysis.',
     'This does not recover significant tissue loci removed by any earlier export filter.',
     'Valid cfDNA tests are counted irrespective of nominal/FDR positivity.',
+    'Set A is the full exported significant tissue signature. Set B is the independently coverage-eligible cfDNA universe.',
+    'Coverage intersection A/B, A-only, B-only and union counts are supplied; no Venn figure is generated.',
+    'Independent cfDNA coverage eligibility is NOT the same as a valid statistical test or cfDNA differential methylation.',
+    'A valid model can fail despite adequate coverage; original targeted tests are not refitted across the expanded universe.',
+    'Region universe uses ALL author-exported windows before significance selection; CpG universe is human GRCh38 reference loci, excluding spike-ins.',
     'Not testable = exported tissue signature minus valid cfDNA tests: includes missing and invalid results.',
     'Not testable does not establish absence of methylation or absence of tumor-derived DNA.',
     'No validity of a failed/missing test is inferred from coverage in other contrasts.',
@@ -353,6 +419,7 @@ for(name in c('nominal_positive','fdr_positive')) {
 }
 fwrite(concordance$summary,file.path(root,'concordance_summary.tsv'),sep='\t',na='NA')
 fwrite(concordance$availability,file.path(root,'tissue_signature_availability.tsv'),sep='\t',na='NA')
+fwrite(concordance$availability,file.path(root,'tissue_cfdna_set_overlap.tsv'),sep='\t',na='NA')
 positive_counts <- fread(file.path(root,'positive_counts.tsv'))
 feature_counts <- fread(file.path(root,'unique_feature_counts.tsv'))
 writeLines(c('COMBINED GENE ANNOTATION AND TISSUE-cfDNA DIRECTIONAL REPORT',
